@@ -5,7 +5,7 @@ import { PassThrough } from "node:stream";
 import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
 import inject from "light-my-request";
-import { MODULES } from "@aihot/site/modules";
+import { WEB_MODULES } from "@aihot/site/modules/web";
 import { pollFor } from "../../../tests/poll.ts";
 import { createWebServer } from "../server.ts";
 import { SsrCache } from "../app/lib/ssr-cache.server.ts";
@@ -274,7 +274,7 @@ test("home search redirects preserve the original query while ordinary public pa
   assert.equal(redirect.headers.location, "/all" + query);
 });
 
-test("cold documents and cached 200/304 bot reads reach the same 15-second batch", { skip: !MODULES.length && "no module reports document reads" }, async (t) => {
+test("cold documents and cached 200/304 bot reads reach the same 15-second batch", { skip: !WEB_MODULES.some((m) => m.root?.documentHeaders) && "no module reports document reads" }, async (t) => {
   const { get } = await site(t);
   t.mock.timers.enable({ apis: ["setInterval"] });
   const posts: Array<{ headers: Record<string, string>; status: number; count: number }[]> = [];
