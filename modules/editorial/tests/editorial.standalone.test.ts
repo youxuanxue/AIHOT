@@ -187,12 +187,17 @@ test("handoff posts verified mother-draft to copublisher normalize API", async (
 
 test("handoff enforces copublisher matrix routing when enforceRouting is enabled", async () => {
   let postCount = 0;
-  let serveHtmlForRouting = false;
+  let routingMode: "ok" | "html" | "nullRouting" = "ok";
   const server = http.createServer((req, res) => {
     if (req.method === "GET" && req.url?.startsWith("/api/matrix-routing")) {
-      if (serveHtmlForRouting) {
+      if (routingMode === "html") {
         res.writeHead(502, { "content-type": "text/html" });
         res.end("<html><body>Bad Gateway</body></html>");
+        return;
+      }
+      if (routingMode === "nullRouting") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ project: "aihot", routing: null }));
         return;
       }
       res.writeHead(200, { "content-type": "application/json" });
@@ -265,12 +270,21 @@ test("handoff enforces copublisher matrix routing when enforceRouting is enabled
     );
     assert.equal(postCount, 1);
 
-    serveHtmlForRouting = true;
+    routingMode = "html";
     await assert.rejects(
       () => fetchCopublisherMatrixRouting({ project: "aihot", opsUrl }),
       (err: unknown) =>
         err instanceof Error &&
         /non-JSON/i.test(err.message) &&
+        (err as Error & { statusCode?: number }).statusCode === 502,
+    );
+
+    routingMode = "nullRouting";
+    await assert.rejects(
+      () => fetchCopublisherMatrixRouting({ project: "aihot", opsUrl }),
+      (err: unknown) =>
+        err instanceof Error &&
+        /invalid payload/i.test(err.message) &&
         (err as Error & { statusCode?: number }).statusCode === 502,
     );
   } finally {

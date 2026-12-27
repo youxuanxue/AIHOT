@@ -81,6 +81,7 @@ export async function fetchCopublisherMatrixRouting(options?: {
     {
       method: "GET",
       headers: buildAuthHeaders(token, false),
+      signal: AbortSignal.timeout(10_000),
     },
   );
   const rawText = await response.text();
@@ -107,7 +108,15 @@ export async function fetchCopublisherMatrixRouting(options?: {
     err.statusCode = response.status;
     throw err;
   }
-  if (!parsed || typeof parsed !== "object" || !("routing" in parsed)) {
+  const routingValue =
+    parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as { routing?: unknown }).routing
+      : undefined;
+  if (
+    !routingValue ||
+    typeof routingValue !== "object" ||
+    Array.isArray(routingValue)
+  ) {
     const err = new Error(
       `copublisher matrix-routing returned invalid payload for project ${project}`,
     ) as Error & { statusCode?: number };
