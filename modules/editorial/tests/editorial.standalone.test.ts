@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
-import { handoffMotherDraftToCopublisher } from "../backend/handoff.ts";
+import {
+  fetchCopublisherMatrixRouting,
+  handoffMotherDraftToCopublisher,
+} from "../backend/handoff.ts";
 import {
   checkDeterministicDraftGates,
   evaluateStructuredReview,
@@ -177,6 +180,113 @@ test("handoff posts verified mother-draft to copublisher normalize API", async (
     assert.equal(receivedBody?.["source"], "aihot");
     assert.equal(receivedBody?.["card_theme"], "ccgen");
     assert.equal(receivedBody?.["profile_card"], "职场螺丝刀");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("handoff enforces copublisher matrix routing when enforceRouting is enabled", async () => {
+  let postCount = 0;
+  let routingMode: "ok" | "html" | "nullRouting" = "ok";
+  const server = http.createServer((req, res) => {
+    if (req.method === "GET" && req.url?.startsWith("/api/matrix-routing")) {
+      if (routingMode === "html") {
+        res.writeHead(502, { "content-type": "text/html" });
+        res.end("<html><body>Bad Gateway</body></html>");
+        return;
+      }
+      if (routingMode === "nullRouting") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ project: "aihot", routing: null }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          project: "aihot",
+          version: "v3.1",
+          routing: {
+            p0: [{ platform: "gzh", account: "职场螺丝刀", media_types: ["article"] }],
+            p1: [],
+            p2: [],
+            forbidden: [],
+          },
+        }),
+      );
+      return;
+    }
+
+    if (req.method === "POST" && req.url === "/api/packs/normalize") {
+      postCount += 1;
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            pack: {
+              pack_id: "aihot-test-2",
+              pack_type: "article-pack",
+              title: "测试稿",
+              file_name: "aihot-test-2.html",
+              html_sha256: "def456",
+              style_name: "tech-editorial",
+              managed_card_ids: [],
+              warnings: [],
+            },
+          }),
+        );
+      });
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  const opsUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const allowedSummary = await handoffMotherDraftToCopublisher({
+      markdown: "# 测试标题\n\n正文内容。\n",
+      account: "zhichangluosidao",
+      opsUrl,
+      enforceRouting: true,
+    });
+    assert.equal(allowedSummary.pack_id, "aihot-test-2");
+    assert.equal(postCount, 1);
+
+    await assert.rejects(
+      () =>
+        handoffMotherDraftToCopublisher({
+          markdown: "# 测试标题\n\n正文内容。\n",
+          account: "yiqichengzhang",
+          opsUrl,
+          enforceRouting: true,
+        }),
+      /仅允许账号/,
+    );
+    assert.equal(postCount, 1);
+
+    routingMode = "html";
+    await assert.rejects(
+      () => fetchCopublisherMatrixRouting({ project: "aihot", opsUrl }),
+      (err: unknown) =>
+        err instanceof Error &&
+        /non-JSON/i.test(err.message) &&
+        (err as Error & { statusCode?: number }).statusCode === 502,
+    );
+
+    routingMode = "nullRouting";
+    await assert.rejects(
+      () => fetchCopublisherMatrixRouting({ project: "aihot", opsUrl }),
+      (err: unknown) =>
+        err instanceof Error &&
+        /invalid payload/i.test(err.message) &&
+        (err as Error & { statusCode?: number }).statusCode === 502,
+    );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
