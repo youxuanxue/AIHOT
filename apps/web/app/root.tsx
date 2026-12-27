@@ -12,17 +12,24 @@ import { TabBar } from "./components/shell/TabBar";
 import { PullToRefresh } from "./components/shell/PullToRefresh";
 import { usePageTransition } from "./components/shell/transitions";
 import { useDisclosureMotion } from "./lib/disclosure";
+import { useQuietScrollbars } from "./lib/scrollbars";
 import { SearchOverlay } from "./features/search/SearchOverlay";
 import { BackToTop, NavigationProgress, refreshAsked } from "./components/shell/Chrome";
 import { EnglishHint } from "./components/shell/EnglishHint";
 import { buttonClass } from "./components/ui/Controls";
 import { rememberPage, APPEARANCE_BOOT_SCRIPT, THEME_COLOR, useAppearanceSync } from "./lib/local-state";
+import { streamsLoaderScript, TEXT_ENCODER_STREAM_BOOT_SCRIPT } from "./lib/stream-compat";
+import streamsPonyfillUrl from "web-streams-polyfill/dist/ponyfill.js?url&no-inline";
 import { documentRead } from "./lib/api.server";
 import { useHydrated, useHydratedFlag } from "./lib/hydration";
 import { titled } from "./lib/seo";
 import { webModules } from "./site-modules";
 import { Link } from "./lib/link";
 import { feedPath, localeOf, translator, useLocale, useT } from "./lib/i18n";
+
+// Runs before route modules (including English labels evaluated on import) and web-vitals.
+// Older Blink shells lack Array.prototype.at even when the rest of the page hydrates.
+const ARRAY_AT = 'if(!Array.prototype.at)Object.defineProperty(Array.prototype,"at",{configurable:true,writable:true,value:function at(i){var n=this.length,k=Math.trunc(+i)||0;if(k<0)k+=n;if(k>=0&&k<n)return this[k]}})';
 
 export const links: Route.LinksFunction = () => [
   { rel: "icon", href: "/favicon.ico", sizes: "any" },
@@ -56,6 +63,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <meta name="theme-color" media="(prefers-color-scheme: light)" content={THEME_COLOR.light} />
         <meta name="theme-color" media="(prefers-color-scheme: dark)" content={THEME_COLOR.dark} />
         <meta name="apple-mobile-web-app-title" content={SITE.name} />
+        <script dangerouslySetInnerHTML={{ __html: ARRAY_AT }} />
+        <script dangerouslySetInnerHTML={{ __html: streamsLoaderScript(streamsPonyfillUrl) }} />
+        <script dangerouslySetInnerHTML={{ __html: TEXT_ENCODER_STREAM_BOOT_SCRIPT }} />
         <script dangerouslySetInnerHTML={{ __html: APPEARANCE_BOOT_SCRIPT }} />
         {webModules().map((m) => m.root?.bootScript && <script key={m.name} dangerouslySetInnerHTML={{ __html: m.root.bootScript }} />)}
         <Meta />
@@ -75,8 +85,13 @@ export function Layout({ children }: { children: React.ReactNode }) {
 export function meta({ error, location }: Route.MetaArgs) {
   if (!error) return [];
   const t = translator(localeOf(location.pathname));
-  const notFound = isRouteErrorResponse(error) && error.status === 404;
-  return [{ title: titled(notFound ? t("页面不存在", "Page not found") : t("暂时无法加载", "Can't load this page")) }, { name: "robots", content: "noindex" }];
+  const status = isRouteErrorResponse(error) ? error.status : 500;
+  const label = status === 410
+    ? t("页面已下架", "Page removed")
+    : status === 404
+      ? t("页面不存在", "Page not found")
+      : t("暂时无法加载", "Can't load this page");
+  return [{ title: titled(label) }, { name: "robots", content: "noindex" }];
 }
 
 /** Sidebar, main column and phone tab bar around a page (or an error). */
@@ -121,13 +136,14 @@ export default function App() {
   useEffect(() => rememberPage(pathname + search), [pathname, search]);
   usePageTransition();
   useDisclosureMotion();
+  useQuietScrollbars();
   // iOS Safari only shows :active (pressed) styles once the document listens for touches.
   useEffect(() => {
     const noop = () => {};
     document.addEventListener("touchstart", noop, { passive: true });
     return () => document.removeEventListener("touchstart", noop);
   }, []);
-  // The admin pages, the engine's and the modules', have their own chrome.
+  // Module admin pages (ModulePage.admin) have their own chrome.
   if (pathname === "/admin" || pathname.startsWith("/admin/")) return <Outlet />;
   return (
     <>
@@ -146,7 +162,8 @@ export function ErrorBoundary() {
   const { pathname, search, hash } = useLocation();
   const t = useT();
   const status = isRouteErrorResponse(error) ? error.status : 500;
-  const notFound = status === 404;
+  const missing = status === 404 || status === 410;
+  const gone = status === 410;
   useEffect(() => {
     if (!isRouteErrorResponse(error)) {
       (window as Window & { __aihotReportError?: (err: unknown, phase: string) => void }).__aihotReportError?.(error, "boundary");
@@ -157,17 +174,21 @@ export function ErrorBoundary() {
       <div className="max-w-sm text-center">
         <RingMark className="mx-auto mb-5 size-10 text-accent" />
         <div className="mono text-ui-caption text-ink-4">{status}</div>
-        <h1 className="mt-1.5 text-ui-heading font-bold text-ink">{notFound ? t("找不到这个页面", "Page not found") : t("暂时无法加载", "Can't load this page")}</h1>
+        <h1 className="mt-1.5 text-ui-heading font-bold text-ink">
+          {gone ? t("这条内容已下架", "This page has been removed") : missing ? t("找不到这个页面", "Page not found") : t("暂时无法加载", "Can't load this page")}
+        </h1>
         <p className="mt-2 text-ui-label-lg leading-relaxed text-ink-3">
-          {notFound
-            ? t("链接可能有误，或者这条内容已经下架。", "The link may be wrong, or this page has been taken down.")
-            : t("页面暂时无法显示，请重新加载后再试。", "Something went wrong while loading this page. Reload and try again.")}
+          {gone
+            ? t("这条内容已经下架或撤回，可以去看看最新动态。", "This page has been removed or withdrawn. Browse the latest news instead.")
+            : missing
+              ? t("链接可能有误，或者这条内容已经下架。", "The link may be wrong, or this page has been taken down.")
+              : t("页面暂时无法显示，请重新加载后再试。", "Something went wrong while loading this page. Reload and try again.")}
         </p>
         <div className="mt-6 flex flex-wrap justify-center gap-2.5">
-          {!notFound && <Link reloadDocument to={pathname + search + hash} className={buttonClass("primary")}>
+          {!missing && <Link reloadDocument to={pathname + search + hash} className={buttonClass("primary")}>
             {t("重新加载", "Reload")}
           </Link>}
-          <Link reloadDocument to="/" className={buttonClass(notFound ? "primary" : "secondary")}>
+          <Link reloadDocument to="/" className={buttonClass(missing ? "primary" : "secondary")}>
             {t("回到精选", "Back to Top Picks")}
           </Link>
           <Link reloadDocument to="/all" className={buttonClass("secondary")}>

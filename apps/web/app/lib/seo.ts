@@ -2,7 +2,8 @@
 // with the feed filters they carry. The site's name and wording come from site/site.ts;
 //; its address from SITE_URL.
 import type { MetaDescriptor } from "react-router";
-import { STORY_INDEX_MIN_SOURCES, type StoryDetail, type TimelineFilters } from "@aihot/contracts/site";
+import { STORY_INDEX_MIN_SOURCES, type PoolFilters, type StoryDetail, type TimelineFilters } from "@aihot/contracts/site";
+import { parsePoolTab, poolTabValue } from "@aihot/contracts/pool-filters";
 import { REPORT_NAMES, REPORT_NAMES_EN, reportDateLabel, reportDateLabelEn, type ReportDetail } from "@aihot/contracts/reports";
 import { isCategoryKey, isChannelKey, sectionLabelIn, topicName } from "@aihot/contracts/taxonomy";
 import { SITE, subjectAfter, withSubject } from "@aihot/site";
@@ -38,12 +39,16 @@ export interface PageMetaInput {
   rawTitle?: boolean;
   description?: string | null;
   path: string;
-  /** Optional in-site Markdown representation for machine readers. */
+  /** Optional in-site Markdown representation for machine readers (Chinese edition). */
   markdown?: string;
+  /** Optional in-site Markdown representation for the English edition (only when an EN endpoint exists). */
+  markdownEn?: string;
   image?: string | null;
   noindex?: boolean;
   /** Only Google is asked not to index the page; other engines index it unless `noindex`. */
   googleNoindex?: boolean;
+  /** Whether the English edition is indexable; `false` suppresses `hreflang` on both editions for reciprocity. */
+  enIndexable?: boolean;
   nofollow?: boolean;
   type?: "website" | "article";
   jsonLd?: Record<string, unknown> | Array<Record<string, unknown>>;
@@ -83,18 +88,32 @@ export function filterKeep(f: Pick<TimelineFilters, "channel" | "category">): Re
   return { channel: f.channel === "all" ? null : f.channel, category: f.category };
 }
 
-/** Links in shared feed HTML carry only the destination's filters. Pagination starts over unless requested. */
-export function feedListPath(base: string, params: URLSearchParams, changes: Partial<Record<"q" | "tab" | "page" | "tag" | "category" | "channel", string | number | null>>) {
-  const q = base === "/all" ? params.get("q")?.trim().slice(0, 200) : null;
+type FeedChanges = Partial<Record<"q" | "tag" | "category" | "channel", string | null>> & {
+  page?: number | null;
+  tab?: "relevance" | "time" | null;
+  fields?: string[] | null;
+  minScore?: number | null;
+};
+
+/** Links carry only the destination's filters. Pagination starts over unless requested. */
+export function feedListPath(base: string, params: URLSearchParams, changes: FeedChanges) {
+  const { fields, minScore, tab, page, q = params.get("q")?.trim().slice(0, 200), ...quick } = changes;
+  const all = base === "/all";
+  const current = parsePoolTab(all ? params.get("tab") : null);
   return listPath(base, {
-    ...filterParams(readFilters(params)), q, tab: q && params.get("tab") === "relevance" ? "relevance" : null,
-    ...changes,
+    ...filterParams(readFilters(params)), ...quick, q: all ? q : null,
+    tab: all ? poolTabValue({
+      tab: q && (tab === undefined ? current.tab : tab) === "relevance" ? "relevance" : "time",
+      fields: fields === undefined ? current.fields : fields ?? undefined,
+      minScore: minScore === undefined ? current.minScore : minScore ?? undefined,
+    }) : null,
+    page,
   });
 }
 
 /** Filter combinations are browsing views; the unfiltered feed and its archive pages remain indexable. */
-export function hasFeedFilters(filters: TimelineFilters | undefined): boolean {
-  return !!filters && (filters.channel !== "all" || !!filters.category || !!filters.tag);
+export function hasFeedFilters(filters: PoolFilters | undefined): boolean {
+  return !!filters && (filters.channel !== "all" || !!filters.category || !!filters.tag || !!filters.fields?.length || filters.minScore !== undefined);
 }
 
 /** "Title · Site". */
@@ -107,8 +126,8 @@ function waitingForTitle(locale: Locale, title?: string | null) {
   return locale === "en" && needsEnglish(title);
 }
 
-export function titleCacheSeconds(seconds: number, locale: Locale, indexableTitle: string | null) {
-  return waitingForTitle(locale, indexableTitle) ? Math.min(seconds, WAITING_ENGLISH_SECONDS) : seconds;
+export function titleCacheSeconds(seconds: number, locale: Locale, indexableTitle: string | null, waitingForEnglish = false) {
+  return waitingForEnglish || waitingForTitle(locale, indexableTitle) ? Math.min(seconds, WAITING_ENGLISH_SECONDS) : seconds;
 }
 
 export function pageMeta(input: PageMetaInput): MetaDescriptor[] {
@@ -137,14 +156,15 @@ export function pageMeta(input: PageMetaInput): MetaDescriptor[] {
     { name: "twitter:description", content: description },
     { name: "twitter:image", content: image },
   ];
-  // The Markdown versions are the Chinese pages'.
-  if (input.markdown && input.locale === "zh") tags.push({ tagName: "link", rel: "alternate", type: "text/markdown", href: `${base}${input.markdown}` });
+  const markdownHref = input.locale === "en" ? input.markdownEn : input.markdown;
+  if (markdownHref) tags.push({ tagName: "link", rel: "alternate", type: "text/markdown", href: `${base}${markdownHref}` });
   // An English page whose own title is still Chinese (its words not translated yet) stays out of search until they are.
   const noindex = input.noindex || waitingForTitle(input.locale, input.title);
   if (noindex) tags.push({ name: "robots", content: input.nofollow ? "noindex, nofollow" : "noindex, follow" });
   else {
-    // A page in both languages names both, the Chinese as the default, so search engines show readers their own.
-    if (ENGLISH && hasEnglish(input.path.split(/[?#]/)[0]!)) {
+    // Strict hreflang reciprocity: emit alternate language links only when both editions are indexable
+    // (never when this page is noindex/googleNoindex, and never when the English counterpart is not indexable).
+    if (ENGLISH && !input.googleNoindex && input.enIndexable !== false && hasEnglish(input.path.split(/[?#]/)[0]!)) {
       const zh = address(input.path, "zh");
       tags.push(
         { tagName: "link", rel: "alternate", hrefLang: SITE.locale, href: zh },
@@ -156,13 +176,24 @@ export function pageMeta(input: PageMetaInput): MetaDescriptor[] {
     tags.push({ name: "robots", content: "max-image-preview:large" });
     if (input.googleNoindex) tags.push({ name: "googlebot", content: "noindex" });
   }
-  if (input.jsonLd) tags.push({ "script:ld+json": input.jsonLd });
+  if (input.jsonLd) {
+    // Emit one top-level JSON-LD object per <script> tag with an explicit string @context:
+    // Safari/WebKit reader and extension parsers assume top-level objects and throw when given a JSON array.
+    const nodes = Array.isArray(input.jsonLd) ? input.jsonLd : [input.jsonLd];
+    for (const node of nodes) {
+      tags.push({
+        "script:ld+json": typeof node["@context"] === "string" ? node : { "@context": "https://schema.org", ...node },
+      });
+    }
+  }
   return tags;
 }
 
 export function organizationLd() {
   const base = siteUrl();
   const founder = SITE.organization.founder;
+  const orgSameAs = (SITE.organization as { sameAs?: readonly string[] }).sameAs ?? [];
+  const sameAs = [...new Set([...orgSameAs, ...(SITE.github ? [SITE.github] : [])])];
   return {
     "@context": "https://schema.org",
     "@type": "Organization",
@@ -170,6 +201,7 @@ export function organizationLd() {
     name: SITE.organization.name,
     url: base,
     logo: `${base}/icon.png`,
+    ...(sameAs.length ? { sameAs } : {}),
     ...(founder ? {
       founder: {
         "@type": "Person",
@@ -397,21 +429,49 @@ export function reportLd(r: ReportDetail, path: string, description: string, loc
   });
 }
 
-/** The event page collects public reports; their publication times do not date the page itself. */
-export function storyLd(story: StoryDetail, locale: Locale) {
-  const base = siteUrl();
-  const t = translator(locale);
-  const url = address(`/story/${story.publicId}`, locale);
-  const description = story.digest ?? story.summary ?? story.excerpt?.text;
-  const updated = [story.latestAt, story.digest ? story.digestUpdatedAt : null]
-    .filter((at): at is string => !!at).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
-  const reports = [...story.timeline].sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
+function collectionIdentity(path: string, name: string, locale: Locale) {
+  const url = address(path, locale);
   return {
     "@context": "https://schema.org",
     "@type": "CollectionPage",
     "@id": `${url}#collection`,
     url,
-    name: story.title,
+    name,
+  };
+}
+
+/** The latest-issue hub (`/daily`, `/weekly`, `/monthly`): a CollectionPage pointing at the dated issue canonical. */
+export function reportHubLd(r: ReportDetail, hubPath: string, title: string, description: string, locale: Locale) {
+  const base = siteUrl();
+  const issueUrl = address(`/${r.kind}/${r.key}`, locale);
+  return {
+    ...collectionIdentity(hubPath, title, locale),
+    description,
+    inLanguage: inLanguage(locale),
+    isPartOf: websiteRef(locale),
+    image: `${base}${ogPath(`/og/reports/${r.kind}/${r.key}.png`, locale)}`,
+    publisher: siteOrganization(),
+    dateModified: r.generatedAt,
+    mainEntity: {
+      "@type": "NewsArticle",
+      "@id": `${issueUrl}#article`,
+      url: issueUrl,
+      headline: reportTitle(r, locale),
+      datePublished: r.generatedAt,
+    },
+  };
+}
+
+/** The event page collects public reports; their publication times do not date the page itself. */
+export function storyLd(story: StoryDetail, locale: Locale) {
+  const base = siteUrl();
+  const t = translator(locale);
+  const description = story.digest ?? story.summary ?? story.excerpt?.text;
+  const updated = [story.latestAt, story.digest ? story.digestUpdatedAt : null]
+    .filter((at): at is string => !!at).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+  const reports = [...story.timeline].sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
+  return {
+    ...collectionIdentity(`/story/${story.publicId}`, story.title, locale),
     ...(description ? { description } : {}),
     image: `${base}${ogPath(`/og/stories/${story.publicId}.png`, locale)}`,
     inLanguage: inLanguage(locale),
@@ -431,35 +491,71 @@ export function storyLd(story: StoryDetail, locale: Locale) {
 }
 
 /**
- * An indexable event page with a site-authored digest also carries a NewsArticle node, dated by the
- * digest's own time (never a third-party report's publication time).
+ * An indexable event page with a site-authored digest or summary also carries a NewsArticle node,
+ * dated by its digest time (or latest coverage time when no digest timestamp exists yet).
  */
 export function storyArticleLd(story: StoryDetail, locale: Locale) {
-  if (story.sourceCount < STORY_INDEX_MIN_SOURCES || !story.digest || !story.digestUpdatedAt) return null;
+  const description = story.digest?.trim() || story.summary?.trim();
+  const publishedAt = story.digestUpdatedAt ?? story.latestAt;
+  if (story.sourceCount < STORY_INDEX_MIN_SOURCES || !description || !publishedAt) return null;
   const updated = [story.latestAt, story.digestUpdatedAt]
     .filter((at): at is string => !!at).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
   return articleLd({
     locale,
     path: `/story/${story.publicId}`,
     headline: story.title,
-    description: story.digest,
-    publishedAt: story.digestUpdatedAt,
-    modifiedAt: updated && updated !== story.digestUpdatedAt ? updated : undefined,
+    description,
+    publishedAt,
+    modifiedAt: updated && updated !== publishedAt ? updated : undefined,
     image: `/og/stories/${story.publicId}.png`,
     section: story.topics.map((t) => topicName(t.slug, t.name, locale)),
   });
 }
 
-/** A topic page: the collection, when a report last reached it, and the lists its parts show. */
-export function topicLd(input: {
+interface CollectionDetails {
   locale: Locale;
   path: string;
   name: string;
   description: string;
   dateModified: string | null;
+}
+
+function collectionDetails(input: CollectionDetails) {
+  return {
+    ...collectionIdentity(input.path, input.name, input.locale),
+    description: input.description,
+    inLanguage: inLanguage(input.locale),
+    isPartOf: websiteRef(input.locale),
+    ...(input.dateModified ? { dateModified: input.dateModified } : {}),
+  };
+}
+
+/** A browseable multi-source stories archive page (`/stories` / `/en/stories`): CollectionPage with ItemList. */
+export function storiesArchiveLd(input: CollectionDetails & {
+  entries: Array<{ publicId: string; title: string }>;
+}) {
+  return {
+    ...collectionDetails(input),
+    ...(input.entries.length > 0 ? {
+      mainEntity: {
+        "@type": "ItemList",
+        itemListOrder: "https://schema.org/ItemListOrderDescending",
+        numberOfItems: input.entries.length,
+        itemListElement: input.entries.map((entry, i) => ({
+          "@type": "ListItem",
+          position: i + 1,
+          name: entry.title,
+          url: address(`/story/${entry.publicId}`, input.locale),
+        })),
+      },
+    } : {}),
+  };
+}
+
+/** A topic page: the collection, when a report last reached it, and the lists its parts show. */
+export function topicLd(input: CollectionDetails & {
   lists: Array<{ name: string; entries: Array<{ title: string; href: string | null }> }>;
 }) {
-  const url = address(input.path, input.locale);
   // Entries name their event page when they have one (event pages are indexable, most article pages are not).
   const lists = input.lists.filter((l) => l.entries.length > 0).map((l) => ({
     "@type": "ItemList",
@@ -473,15 +569,7 @@ export function topicLd(input: {
     })),
   }));
   return {
-    "@context": "https://schema.org",
-    "@type": "CollectionPage",
-    "@id": `${url}#collection`,
-    url,
-    name: input.name,
-    description: input.description,
-    inLanguage: inLanguage(input.locale),
-    isPartOf: websiteRef(input.locale),
-    ...(input.dateModified ? { dateModified: input.dateModified } : {}),
+    ...collectionDetails(input),
     ...(lists.length > 0 ? { mainEntity: lists.length === 1 ? lists[0] : lists } : {}),
   };
 }

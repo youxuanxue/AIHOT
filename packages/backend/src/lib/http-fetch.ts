@@ -107,10 +107,14 @@ export interface GuardedFetchOptions {
   truncate?: boolean;
   /** Follow redirects manually so every hop passes the SSRF guard. */
   maxRedirects?: number;
+  /** If the first response redirects, follow only this status and exact destination. */
+  expectedRedirect?: { status: number; url: string };
   /** Keeps every hop on the original origin when the URL itself may carry credentials (never relaxes the automatic rule). */
   redirectPolicy?: "same-origin";
   /** "egress" by default; see EgressRoute. */
   route?: EgressRoute;
+  /** Revalidate work delayed behind other requests to this origin, before the first send only. */
+  afterQueue?: () => Promise<void>;
   /** Paid clients may classify a port/DNS failure only before any request to the provider started. */
   beforeSendError?: (error: unknown) => never;
   /**
@@ -139,10 +143,57 @@ export class HttpStatusError extends Error {
   }
 }
 
+/** The body exceeded the caller's byte limit, regardless of its HTTP status. */
+export class ResponseTooLargeError extends Error {
+  readonly status: number;
+  constructor(hostname: string, status: number) {
+    super(`Response too large from ${hostname}`);
+    this.status = status;
+  }
+}
+
 /** A response that must be the resource itself: anything but 200 is an error naming the status (and `what` was asked for). */
 export function requireOk(res: GuardedResponse, what?: string): GuardedResponse {
   if (res.status !== 200) throw new HttpStatusError(res.status, what ? `HTTP ${res.status} for ${what}` : `HTTP ${res.status}`);
   return res;
+}
+
+/** HTTP conditional-request validators remembered across fetches of the same URL. */
+export interface ConditionalCache {
+  etag?: string | null;
+  lastModified?: string | null;
+}
+
+export interface ConditionalFetchResult {
+  notModified: boolean;
+  response: GuardedResponse;
+  cache: ConditionalCache;
+}
+
+/** Builds `If-None-Match` / `If-Modified-Since` headers from saved validators. */
+export function conditionalHeaders(cache?: ConditionalCache | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (cache?.etag) out["if-none-match"] = cache.etag;
+  if (cache?.lastModified) out["if-modified-since"] = cache.lastModified;
+  return out;
+}
+
+/** Extracts updated conditional-request validators from a response, keeping prior values when omitted on 304. */
+export function extractConditionalCache(headers: Headers, prev?: ConditionalCache | null): ConditionalCache {
+  const etag = headers.get("etag") ?? prev?.etag ?? null;
+  const lastModified = headers.get("last-modified") ?? prev?.lastModified ?? null;
+  return { ...(etag ? { etag } : {}), ...(lastModified ? { lastModified } : {}) };
+}
+
+/** Performs a guarded GET with conditional validators, reporting `notModified` on HTTP 304. */
+export async function conditionalFetch(
+  input: string,
+  opts: GuardedFetchOptions & { cache?: ConditionalCache | null } = {},
+): Promise<ConditionalFetchResult> {
+  const { cache, headers, ...rest } = opts;
+  const response = await guardedFetch(input, { ...rest, headers: { ...conditionalHeaders(cache), ...headers } });
+  const nextCache = extractConditionalCache(response.headers, response.status === 304 ? cache : null);
+  return { notModified: response.status === 304, response, cache: nextCache };
 }
 
 /** How the collectors introduce themselves: the site's own crawler name and address (site/site.ts). */
@@ -194,7 +245,8 @@ async function acquireOrigin(origin: string, signal: AbortSignal) {
   signal.throwIfAborted();
   const slots = origins.get(origin) ?? { active: 0, waiting: new Set<() => void>() };
   origins.set(origin, slots);
-  if (slots.active < originConcurrencyLimit) slots.active++;
+  const queued = slots.active >= originConcurrencyLimit;
+  if (!queued) slots.active++;
   else await new Promise<void>((resolve, reject) => {
     const admit = () => {
       slots.active++;
@@ -208,11 +260,12 @@ async function acquireOrigin(origin: string, signal: AbortSignal) {
     slots.waiting.add(admit);
     signal.addEventListener("abort", abort, { once: true });
   });
-  return () => {
+  function release() {
     slots.active--;
     admitWaiting(slots);
     if (!slots.active) origins.delete(origin);
-  };
+  }
+  return { release, queued };
 }
 
 export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}): Promise<GuardedResponse> {
@@ -237,7 +290,7 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
   let method = (opts.method ?? "GET").toUpperCase();
   let requestBody = opts.body;
   for (let hop = 0; ; hop++) {
-    const release = await acquireOrigin(url.origin, signal).catch((error: unknown) => {
+    const { release, queued } = await acquireOrigin(url.origin, signal).catch((error: unknown) => {
       if (hop === 0 && opts.beforeSendError && signal.aborted) {
         opts.beforeSendError(new errors.ConnectTimeoutError("Timed out waiting for a local origin request slot"));
       }
@@ -248,6 +301,12 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
         if (hop === 0 && opts.beforeSendError) opts.beforeSendError(error);
         throw error;
       });
+      if (queued && hop === 0 && opts.afterQueue) {
+        await withinDeadline(opts.afterQueue(), signal).catch(error => {
+          if (signal.aborted && opts.beforeSendError) opts.beforeSendError(new errors.ConnectTimeoutError("Timed out checking a queued request"));
+          throw error;
+        });
+      }
       const viaProxy = proxied(url, route, privateHosts);
       const privateHost = privateHosts.includes(hostOf(url));
       const primary = dispatcherFor(viaProxy, privateHost);
@@ -293,6 +352,11 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
         if (hop >= maxRedirects) throw new Error("Too many redirects");
         const next = new URL(res.headers.get("location")!, url);
         if (originBound && next.origin !== initialOrigin) throw new Error("Blocked cross-origin redirect for a protected request");
+        if (hop === 0 && opts.expectedRedirect) {
+          const expected = opts.expectedRedirect;
+          if (res.status !== expected.status) throw new HttpStatusError(res.status, `Expected HTTP ${expected.status} redirect, got HTTP ${res.status}`);
+          if (next.href !== expected.url) throw new HttpStatusError(res.status, "Unexpected redirect destination");
+        }
         url = next;
         if (((res.status === 301 || res.status === 302) && method === "POST") || (res.status === 303 && method !== "GET" && method !== "HEAD")) {
           method = "GET";
@@ -307,7 +371,7 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
       if (res.body) {
         for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
           if (size + chunk.byteLength > maxBytes) {
-            if (!opts.truncate) throw new Error(`Response too large from ${url.hostname}`);
+            if (!opts.truncate) throw new ResponseTooLargeError(url.hostname, res.status);
             // Leaving the loop cancels the rest of the body.
             chunks.push(Buffer.from(chunk.subarray(0, maxBytes - size)));
             truncated = true;

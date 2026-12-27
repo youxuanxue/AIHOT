@@ -23,9 +23,10 @@ import { Nameplate } from "./Nameplate";
 import { IssueDots } from "./IssueDots";
 import { Picture } from "../../components/ui/Picture";
 import { formatCount, monthDay } from "../../lib/format.ts";
-import { EDITION, MOTTO, dateLine, dateMark, headline, kindName, metricItems, neighbourLabel, reportPath, shortDay } from "./format";
+import { EDITION, MOTTO, dailyWindowLabel, dateLine, dateMark, headline, kindName, metricItems, neighbourLabel, reportPath, shortDay } from "./format";
 import { Link } from "../../lib/link";
 import { L, translator, useLocale, useT, type Locale } from "../../lib/i18n";
+import { failedBeforeHydration } from "../../lib/hydration";
 import { jumpTo } from "../../lib/motion";
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -39,6 +40,7 @@ function Masthead({ report, index, quiet }: { report: ReportDetail; index: Repor
   const locale = useLocale();
   const t = useT();
   const mark = dateMark(report.kind, report.key, locale);
+  const windowLabel = report.kind === "daily" ? dailyWindowLabel(report.windowStart, report.windowEnd, locale) : null;
   return (
     <header className="pt-5 lg:pt-0">
       <div className="flex items-center justify-between gap-4 text-ui-caption text-ink-4">
@@ -54,9 +56,10 @@ function Masthead({ report, index, quiet }: { report: ReportDetail; index: Repor
               {/* What the issue is searched by, as its title says, with its full date. */}
               {t(SEO_TITLES.latestReport(report.kind, dateLine(report.kind, report.key)), (ENGLISH?.seoTitles ?? SEO_TITLES).latestReport(report.kind, dateLine(report.kind, report.key, locale)))}
             </span>
-            <Nameplate which={report.kind} className="block h-[44px] w-auto @[520px]:h-[58px] @[880px]:h-[74px] @[1040px]:h-[84px]" />
           </h1>
+          <Nameplate which={report.kind} className="block h-[44px] w-auto @[520px]:h-[58px] @[880px]:h-[74px] @[1040px]:h-[84px]" />
           <p className={`mt-3 text-ui-caption-md ${t("tracking-[0.36em]", "uppercase tracking-[0.08em]")} text-ink-4 @[880px]:mt-4 @[880px]:text-ui-caption-lg`}>{t(REPORTS.imprint, ENGLISH?.reports.imprint ?? REPORTS.imprint)}</p>
+          {windowLabel && <p className="num mt-1.5 text-ui-caption text-ink-4">{windowLabel}</p>}
         </div>
         {/* 报眼: the box beside the nameplate, as a Chinese daily sets it: the issue and the date in the
             nameplate's dots, and on wider paper the issue calendar beside them. */}
@@ -272,20 +275,23 @@ function pagesOf(report: ReportDetail, leadStory: ReportCitation | null, locale:
 }
 
 /**
- * The lead's picture; landscape pictures are cropped to between 16:10 and 2:1. A picture that is not
- * the lead's own (a weekly or monthly's, from its first highlight) is captioned with its story.
+ * The lead's picture, at its full width however wide; one too tall is cropped to 16:10 when landscape, 4:5 when
+ * not. A picture whose size the article does not give holds a 16:9 place until it loads, and is cropped to that
+ * when taller. A picture that is not the lead's own (a weekly or monthly's, from its first highlight) is captioned
+ * with its story.
  */
 function LeadPicture({ cover, onError, priority = false, className = "" }: { cover: NonNullable<ReportDetail["cover"]>; onError: () => void; priority?: boolean; className?: string }) {
   const t = useT();
-  const ratio = cover.width && cover.height ? cover.width / cover.height : 16 / 9;
-  const shown = ratio >= 1.25 ? Math.min(2, Math.max(1.6, ratio)) : Math.max(0.8, ratio);
+  const ratio = cover.width && cover.height ? cover.width / cover.height : null;
+  const tallest = ratio === null ? 16 / 9 : ratio >= 1.25 ? 1.6 : 0.8;
   return (
     <figure className={className}>
-      <div className="overflow-hidden well rounded-panel" style={{ aspectRatio: shown }}>
+      <div className="@container overflow-hidden well rounded-panel">
         <Picture src={cover.url} srcSet={cover.srcSet}
           sizes={priority ? "(min-width: 1700px) 780px, (min-width: 1580px) calc(100vw - 920px), (min-width: 1420px) calc(100vw - 880px), (min-width: 1176px) calc(100vw - 540px), (min-width: 1140px) calc(100vw - 600px), (min-width: 941px) calc(100vw - 260px), (min-width: 700px) calc(100vw - 144px), (min-width: 640px) 608px, calc(100vw - 32px)" :"auto, (min-width: 1180px) 300px, (min-width: 640px) 608px, calc(100vw - 32px)"}
           width={cover.width ?? undefined} height={cover.height ?? undefined}
-          alt="" loading={priority ? "eager" : "lazy"} fetchPriority={priority ? "high" : "auto"} decoding="async" onError={onError} className="size-full object-cover" />
+          alt="" loading={priority ? "eager" : "lazy"} fetchPriority={priority ? "high" : "auto"} decoding="async" ref={failedBeforeHydration(onError)} onError={onError}
+          className="w-full object-cover" style={{ aspectRatio: ratio === null ? "auto 16 / 9" : undefined, maxHeight: `calc(100cqw / ${tallest})` }} />
       </div>
       {cover.caption && <figcaption className="mt-2.5 line-clamp-2 text-ui-caption-lg leading-[1.6] text-ink-4">{t(<>图 · {cover.caption}</>, <>Image · {cover.caption}</>)}</figcaption>}
     </figure>

@@ -7,7 +7,7 @@ import { POLICY, SITE } from "@aihot/site";
 import { sql, type Db } from "../db.ts";
 import { isChineseText } from "../lib/text.ts";
 import { isEmptyOrLinkOnly, quotedTweetIdSql, withXArticle } from "../content/posts.ts";
-import { proxiedImage, proxiedImageSet } from "../media/imgproxy.ts";
+import { filterMediaItems, proxiedImage, proxiedImageSet } from "../media/imgproxy.ts";
 import { sourceOwnsPost } from "../sources/account.ts";
 import { displayTags, publicSourceName } from "./rules.ts";
 import { foldableSelectionCondition, seatedCondition, storyReportCondition } from "./scope.ts";
@@ -32,6 +32,7 @@ export interface ItemRow {
   visibility: string;
   body_mode: "full" | "summary";
   suppress_original?: boolean;
+  stripped_images?: string[];
   indexable: boolean;
   fact_id: number | null;
   source_id: string;
@@ -55,11 +56,20 @@ export interface ItemRow {
 /** The article fields shared by the website, API, Agent tools and both RSS formats. */
 export const PUBLIC_ITEM_COLUMNS = sql`p.article_id AS id, p.title, p.summary, p.url, p.category, p.published_at, s.name AS source_name`;
 
+/** First usable picture in article order for report and hot-story covers. */
+export const COVER_IMAGE_JOIN = sql`CROSS JOIN LATERAL (
+  SELECT m FROM jsonb_array_elements(coalesce(a.media, '[]'::jsonb)) m
+  WHERE m->>'kind' = 'image' AND coalesce((m->>'width')::numeric, 800) >= 480
+    AND coalesce(m->>'url', '') ~* '^https?://'
+    AND NOT (btrim(m->>'url') = ANY(p.stripped_images))
+  LIMIT 1
+) img`;
+
 /** Columns every item listing selects. Internal judgement details never leave this layer. */
 export const ITEM_COLUMNS = sql`
   ${PUBLIC_ITEM_COLUMNS}, p.original_title, p.reason, p.tags, p.score,
   p.selected, p.seat, p.channel, p.discovered_at, p.timeline_at, p.visibility,
-  p.body_mode, p.suppress_original, p.indexable, p.fact_id, s.id AS source_id, s.participation_mode AS source_mode,
+  p.body_mode, p.suppress_original, p.stripped_images, p.indexable, p.fact_id, s.id AS source_id, s.participation_mode AS source_mode,
   CASE WHEN NOT p.suppress_original THEN a.x_post END AS x_post,
   CASE WHEN p.body_mode = 'full' THEN a.x_article - 'html' END AS x_article,
   a.author, a.language,
@@ -159,7 +169,7 @@ function mediaView(m: Record<string, any>, mode: "card" | "thumb" | "full" = "th
   };
 }
 
-export function xView(row: Pick<ItemRow, "x_post" | "zh_text"> & Partial<Pick<ItemRow, "quoted_zh" | "author_avatar_url" | "x_article">>, compact = false, responsive = compact): XPostView | null {
+export function xView(row: Pick<ItemRow, "x_post" | "zh_text"> & Partial<Pick<ItemRow, "quoted_zh" | "author_avatar_url" | "x_article" | "stripped_images">>, compact = false, responsive = compact): XPostView | null {
   const x = withXArticle(row.x_post, row.x_article ?? null);
   if (!x) return null;
   const quoted = x.quoted && typeof x.quoted === "object"
@@ -168,7 +178,7 @@ export function xView(row: Pick<ItemRow, "x_post" | "zh_text"> & Partial<Pick<It
       translation: !isEmptyOrLinkOnly(String(x.quoted.text ?? "")) && row.quoted_zh && row.quoted_zh.trim() !== String(x.quoted.text ?? "").trim() ? row.quoted_zh : null,
     }
     : null;
-  const media = ((x.media ?? []) as Array<Record<string, any>>)
+  const media = filterMediaItems((x.media ?? []) as Array<Record<string, any>>, row.stripped_images)
     .map((raw) => ({ raw, view: mediaView(raw, compact || !responsive ? "thumb" : "full", responsive) }))
     .filter((entry): entry is { raw: Record<string, any>; view: MediaView } => entry.view !== null);
   const avatarUrl = row.author_avatar_url ?? x.avatarUrl;
@@ -282,6 +292,41 @@ export function toFeedItemSummary(row: ItemRow): FeedItemSummary {
  */
 export function isChineseBody(a: { language?: string | null; body_text?: string | null }): boolean {
   return isChineseText(a.body_text ?? "", a.language);
+}
+
+/**
+ * Whether an article's shown body is written in Chinese and therefore stripped on the English
+ * item page (matching detail.ts + english.ts `bodyLanguage === "zh"`).
+ */
+export function isChineseOriginItem(row: {
+  channel: string;
+  body_mode: string;
+  suppress_original?: boolean;
+  language?: string | null;
+  body_text?: string | null;
+  body_html?: string | null;
+  has_body_html?: boolean;
+  x_post?: Record<string, any> | null;
+  x_article?: { text?: string; html?: string | null } | null;
+  x_article_html?: string | null;
+  has_x_article_html?: boolean;
+  zh_text?: string | null;
+}): boolean {
+  if (showsPost(row)) {
+    const hasXArticleHtml = row.has_x_article_html ?? (!!row.x_article_html || !!row.x_article?.html);
+    if (hasXArticleHtml) {
+      return isChineseText(row.x_article?.text ?? "", row.language);
+    }
+    const text = String(row.x_post?.text ?? row.body_text ?? "");
+    const written = row.x_article?.text ?? text;
+    const hasTranslation = !row.x_article?.text && !isEmptyOrLinkOnly(text) && !!row.zh_text && row.zh_text.trim() !== text.trim();
+    return !hasTranslation && !!written.trim() && isChineseText(written, row.language);
+  }
+  const hasBodyHtml = row.has_body_html ?? !!row.body_html;
+  if (row.body_mode === "full" && hasBodyHtml) {
+    return isChineseBody(row);
+  }
+  return false;
 }
 
 /** The complete Chinese translation an export (Markdown, full RSS) carries; a page also shows a partial one. */

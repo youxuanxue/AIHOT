@@ -30,6 +30,19 @@ async function reader(starred: unknown[] = []) {
 
 const displayDate = (value: string) => `${beijingDate(value)} ${beijingTime(value)}`;
 
+test("the last pool selection survives clearing, damaged storage and failed saves are harmless", async () => {
+  const { state, values, setDenied } = await reader();
+  assert.equal(state.readLastPoolFilters(), null);
+  state.saveLastPoolFilters({ fields: ["video", "coding", "video"], minScore: 55 });
+  state.saveLastPoolFilters({});
+  assert.deepEqual(state.readLastPoolFilters(), { fields: ["coding", "video"], minScore: 55 });
+  values.set(state.KEYS.poolFilters, "time.unknown.101");
+  assert.equal(state.readLastPoolFilters(), null);
+  setDenied(true);
+  state.saveLastPoolFilters({ minScore: 70 });
+  assert.equal(state.readLastPoolFilters(), null);
+});
+
 test("import keeps bookmarks with invalid dates and persists displayable replacements", async () => {
   const invalid = ["broken", "", "999999-01-01", "+275760-09-13T00:00:00.000Z", null, 42, {}];
   const { state, values } = await reader();
@@ -140,6 +153,37 @@ test("appearance startup applies a saved browser font before rendering and safel
     assert.equal(attributes["data-font"], font === "browser" ? "browser" : "system");
     assert.equal(attributes["data-theme"], font === "denied" ? "light" : "dark");
   }
+});
+
+test("older browsers can apply a reader's theme and return to the system colours", async (t) => {
+  const { state } = await reader();
+  const attributes = new Map<string, string>();
+  const themeTag = (scheme: string) => ({
+    getAttribute: (name: string) => name === "media" ? `(prefers-color-scheme: ${scheme})` : null,
+    content: "",
+  });
+  // Older Chrome can read the media attribute without exposing HTMLMetaElement.media.
+  const tags = [themeTag("light"), themeTag("dark")];
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: {
+      documentElement: { setAttribute: (key: string, value: string) => { attributes.set(key, value); } },
+      querySelectorAll: () => tags,
+    },
+  });
+  t.after(() => {
+    if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
+    else Reflect.deleteProperty(globalThis, "document");
+  });
+
+  state.applyTheme("dark", false);
+  assert.equal(attributes.get("data-theme"), "dark");
+  assert.deepEqual(tags.map(tag => tag.content), [state.THEME_COLOR.dark, state.THEME_COLOR.dark]);
+
+  state.applyTheme("light", true);
+  assert.equal(attributes.get("data-theme"), "light");
+  assert.deepEqual(tags.map(tag => tag.content), [state.THEME_COLOR.light, state.THEME_COLOR.dark]);
 });
 
 test("font choices survive version-1 backups and denied writes without touching existing reader data", async () => {

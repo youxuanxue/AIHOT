@@ -8,12 +8,12 @@ import { localizePath } from "@aihot/contracts/reader-pages";
 // Each answer's overlay runs twice: once to gather the texts it shows, once to put their English in. The worker
 // gathers through the same overlays, so what it translates is what the pages show.
 import type {
-  ChangelogResponse, FeedItemSummary, GroupReportsResponse, HotEntryView, HotParticipant, HotResponse, HotStripEntry, ItemAvailability,
-  PoolResponse, SearchSuggestions, SiteItemDetail, SiteStats, SourceRef, StoryDetail, StoryFollowupsResponse, StoryReportView, TimelineResponse,
+  ChangelogResponse, FeedItemSummary, GroupReport, GroupReportsResponse, HotEntryView, HotParticipant, HotResponse, HotStripEntry, ItemAvailability,
+  PoolResponse, SearchSuggestions, SiteItemDetail, SiteStats, SourceRef, StoriesArchiveResponse, StoryArchiveEntry, StoryDetail, StoryFollowupsResponse, StoryReportView, TimelineResponse,
   TopicGroup, TopicLink, TopicPage, TopicSummary, TopicsResponse,
 } from "@aihot/contracts/site";
 import {
-  REPORT_NAMES_EN, type ReportCitation, type ReportDetail, type ReportIndexResponse, type ReportKind, type ReportLatestPage, type ReportNavigationResponse,
+  reportIssueName, REPORT_NAMES_EN, type ReportCitation, type ReportDetail, type ReportIndexResponse, type ReportKind, type ReportLatestPage, type ReportNavigationResponse,
 } from "@aihot/contracts/reports";
 import { ENGLISH, HAN, needsEnglish } from "@aihot/contracts/english";
 
@@ -22,6 +22,7 @@ import { sectionLabelIn, topicDefinition, topicName } from "@aihot/contracts/tax
 import { TOPIC_GROUP_EN } from "@aihot/industry/english";
 import { SITE, withSubject } from "@aihot/site";
 import { sql } from "../db.ts";
+import { cached } from "../lib/cache.ts";
 import { cacheNotifyEpoch, isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
 import { sha256 } from "../lib/ids.ts";
 import { mentionsIn } from "./mentions.ts";
@@ -29,7 +30,11 @@ import type { V1ItemPayload } from "./items.ts";
 import { siteUrl } from "./links.ts";
 import { COMPOSED_OVERVIEW, SECTION_KEY, type ComposedOverview, type dailyWithNotes, type FeedIssue, type V1DailyResponse, type V1PeriodResponse, type v1Dailies, type v1Periods } from "./reports.ts";
 import { publicSourceName } from "./rules.ts";
-import { cardText, type v1HotTopics, type v1Story } from "./stories.ts";
+import {
+  archiveStoryStatus, cardText, effectiveStoryLatestAt, getStoriesArchiveIndex, STORIES_ARCHIVE_PAGE_SIZE, storyTopicsByStoryId,
+  type StoryArchiveIndexRow, type v1HotTopics, type v1Story,
+} from "./stories.ts";
+import { storyOriginSummaries, storyTexts } from "./story-text.ts";
 import { monogramOf } from "./topics.ts";
 
 /** How a text is translated: a headline, running text, or a name (its established English name, else as written). */
@@ -159,8 +164,12 @@ export const originalShown = (alias: string) => sql`(${sql(alias)}.visibility <>
 export const usableCopy = sql`(c.original_of IS NULL OR EXISTS (SELECT 1 FROM publications w WHERE w.article_id = c.original_of AND ${originalShown("w")} OFFSET 0))`;
 
 let translations = new Map<string, { at: number; en: string | null }>();
+export function clearEnglishCopyCache(): void {
+  translations = new Map();
+}
 registerLocalCacheInvalidator(scope => {
-  if (matchesCacheScope(scope, ["lists", "reports"])) translations = new Map();
+  if (matchesCacheScope(scope, ["lists", "reports", "stories", "leaderboard"])) translations = new Map();
+  if (matchesCacheScope(scope, ["lists", "hot", "stories"])) enStoriesArchiveIndex.clear();
 });
 
 /** The English of these texts, where the worker has it. */
@@ -196,6 +205,11 @@ export async function englishOf(texts: Iterable<string>): Promise<Map<string, st
   return result;
 }
 
+/** Applies a pre-fetched English translation map to an answer without issuing per-answer DB queries. */
+export function applyEnglish<T>(value: T, overlay: Overlay<T>, en: ReadonlyMap<string, string>): T | Promise<T> {
+  return overlay(value, new Apply(en));
+}
+
 /** The answer in English. Only for sites with an English edition: the routes exist only there. */
 export async function inEnglish<T>(value: T, overlay: Overlay<T>): Promise<T> {
   const wanted = await wantedIn(value, overlay);
@@ -211,7 +225,19 @@ const topicLink = <L extends TopicLink>(t: L): L => ({ ...t, name: topicName(t.s
 const topicGroup = (g: TopicGroup): TopicGroup => ({ ...g, ...(TOPIC_GROUP_EN[g.key] ?? {}) });
 
 export function feedItem(it: FeedItemSummary, c: Copy): FeedItemSummary {
-  const [title, summary, reason] = c.all([["headline", it.title], ["text", it.summary], ["text", it.reason]], it.id);
+  let title: string;
+  let summary: string | null;
+  let reason: string | null;
+  if (it.selected) {
+    [title, summary, reason] = c.all([["headline", it.title], ["text", it.summary], ["text", it.reason]], it.id);
+  } else {
+    title = c.one("headline", it.title, it.id);
+    const rawSummary = c.one("text", it.summary, it.id);
+    // Unselected pool items pre-translate headlines in the background and defer long summaries to human
+    // detail visits; omit untranslated Chinese summaries on list cards (X cards render summary as text).
+    summary = !needsEnglish(title) && needsEnglish(rawSummary) ? (it.x ? title : null) : rawSummary;
+    reason = null;
+  }
   return {
     ...it, title, summary, reason,
     source: source(it.source, c),
@@ -225,8 +251,15 @@ const hotStrip = (h: HotStripEntry, c: Copy): HotStripEntry => ({
   ...h, title: c.one("headline", h.title), participants: h.participants.map((p) => participant(p, c)),
 });
 
+const groupReport = (x: GroupReport, c: Copy): GroupReport => ({ ...x, title: c.one("headline", x.title, x.id), source: source(x.source, c) });
+
 export const timeline: Overlay<TimelineResponse> = (r, c) => ({
-  ...r, cards: r.cards.map((card) => ({ ...card, item: feedItem(card.item, c) })), hot: r.hot && r.hot.map((h) => hotStrip(h, c)),
+  ...r,
+  cards: r.cards.map((card) => ({
+    ...card, item: feedItem(card.item, c),
+    ...(card.developments ? { developments: card.developments.map((d) => groupReport(d, c)) } : {}),
+  })),
+  hot: r.hot && r.hot.map((h) => hotStrip(h, c)),
 });
 
 export const pool: Overlay<PoolResponse> = (r, c) => ({ ...r, items: r.items.map((it) => feedItem(it, c)) });
@@ -245,6 +278,8 @@ export const itemDetail: Overlay<SiteItemDetail> = async (d, c) => {
     story: d.story && { ...d.story, title: c.one("headline", d.story.title) },
     relatedStories: d.relatedStories.map((s) => ({ ...s, title: c.one("headline", s.title) })),
     ...(d.sameEvent ? { sameEvent: { ...d.sameEvent, title: c.one("headline", d.sameEvent.title, d.sameEvent.id) } } : {}),
+    ...(d.developments ? { developments: d.developments.map((x) => groupReport(x, c)) } : {}),
+    ...(d.followups !== undefined ? { followups: d.followups ? await followups(d.followups, c) : null } : {}),
     topics: d.topics.map(topicLink),
     x: d.x && { ...d.x, quoted: d.x.quoted && { ...d.x.quoted, translationHtml: null } },
     body: chinese ? null : d.body && { ...d.body, zh: null, zhKind: null },
@@ -252,13 +287,12 @@ export const itemDetail: Overlay<SiteItemDetail> = async (d, c) => {
     hasTranslation: false,
     bodyLanguage: "original",
     markdownAvailable: false,
+    thinEnglish: chinese,
     mentions: await c.mentions([summary]),
   };
 };
 
-export const groupReports: Overlay<GroupReportsResponse> = (r, c) => ({
-  ...r, reports: r.reports.map((x) => ({ ...x, title: c.one("headline", x.title, x.id), source: source(x.source, c) })),
-});
+export const groupReports: Overlay<GroupReportsResponse> = (r, c) => ({ ...r, reports: r.reports.map((x) => groupReport(x, c)) });
 
 export const followups: Overlay<StoryFollowupsResponse> = (r, c) => ({
   ...r,
@@ -323,7 +357,7 @@ const citation = (x: ReportCitation, c: Copy): ReportCitation => {
 /** The issue's own name: a daily's, or the composer's for a weekly or monthly without a headline of its own. */
 function issueTitle(r: ReportDetail, c: Copy): string {
   if (r.kind === "daily") return `${withSubject(REPORT_NAMES_EN.daily)} · ${r.key}`;
-  const composed = `${SITE.name} ${r.kind === "weekly" ? "周报" : "月报"} · ${r.key}`;
+  const composed = reportIssueName(SITE.name, r.kind, r.key);
   return r.title === composed ? `${SITE.name} ${REPORT_NAMES_EN[r.kind]} · ${r.key}` : c.one("headline", r.title);
 }
 
@@ -426,6 +460,7 @@ export const topicPage: Overlay<TopicPage> = (r, c) => ({
   ...r,
   topic: { ...topicSummary(r.topic, c), groupName: TOPIC_GROUP_EN[r.topic.group]?.name ?? r.topic.groupName },
   items: r.items.map((it) => feedItem(it, c)),
+  ...(r.rows ? { rows: r.rows.map((row) => (row.developments ? { ...row, developments: row.developments.map((d) => groupReport(d, c)) } : row)) } : {}),
 });
 
 export const suggestions: Overlay<SearchSuggestions> = (r, c) => ({
@@ -466,7 +501,14 @@ const v1Entry = <E extends { title: string; summary?: string | null; source: { n
 
 /** v1 items and search results. */
 export const v1Items = (by: V1Reader) => <R extends { items: V1ItemPayload[] }>(r: R, c: Copy): R => ({
-  ...r, items: r.items.map((i) => ({ ...v1Entry(i, c, by), reason: c.one("text", i.reason) })),
+  ...r,
+  items: r.items.map((i) => {
+    const entry = v1Entry(i, c, by);
+    // Unselected pool items pre-translate headlines in the background; when an English title is present
+    // without an English summary yet, omit the Chinese summary rather than mixing languages on v1/Agent/MCP.
+    const summary = !i.selected && !needsEnglish(entry.title) && needsEnglish(entry.summary) ? null : entry.summary;
+    return { ...entry, summary, reason: c.one("text", i.reason) };
+  }),
 });
 
 type V1Hot = Awaited<ReturnType<typeof v1HotTopics>>;
@@ -570,4 +612,148 @@ const symbolsOf = (v: object) => Object.fromEntries(Object.getOwnPropertySymbols
 /** A v1 answer in English: its texts, then its links. */
 export async function v1InEnglish<T>(value: T, overlay: Overlay<T>): Promise<T> {
   return englishLinks(await inEnglish(value, overlay));
+}
+
+/** Whether every text needing English in `texts` has a usable translation in `en`. */
+export function areTextsReady(texts: Iterable<string | null | undefined>, en: ReadonlyMap<string, string>): boolean {
+  for (const text of texts) {
+    if (needsEnglish(text) && !en.has(text)) return false;
+  }
+  return true;
+}
+
+/** Checks atomic English readiness against `english_copy` for a set of texts rendered via `c.all(...)`. */
+export async function allEnglishReady(texts: Iterable<string | null | undefined>): Promise<boolean> {
+  if (!ENGLISH) return false;
+  const needed: string[] = [];
+  for (const text of texts) if (needsEnglish(text)) needed.push(text);
+  if (needed.length === 0) return true;
+  return areTextsReady(needed, await englishOf(needed));
+}
+
+/** Atomic English copy fields for an item page (matching `itemDetail`). */
+export function itemAtomicTexts(item: { title: string; summary: string | null; reason: string | null }): Array<string | null> {
+  return [item.title, item.summary, item.reason];
+}
+
+/** Atomic English copy fields for a story page (matching `storyHeading`). */
+export function storyAtomicTexts(s: { title: string; digest: string | null; summary: string | null; excerpt?: { text: string } | null }): Array<string | null | undefined> {
+  return [s.title, s.digest, s.summary, s.excerpt?.text];
+}
+
+interface EnStoryArchiveItem {
+  row: StoryArchiveIndexRow;
+  title: string;
+  summary: string | null;
+  latestAt: Date | null;
+}
+
+/**
+ * Filters indexable multi-source stories to those passing atomic English readiness (matching sitemap.ts
+ * and /story/:publicId enIndexable) so /en/stories never shows untranslated Chinese titles or copy.
+ */
+async function readEnStoriesArchiveIndex(now: Date): Promise<EnStoryArchiveItem[]> {
+  if (!ENGLISH) return [];
+  const rows = await getStoriesArchiveIndex(now);
+  if (rows.length === 0) return [];
+  const ids = rows.map((r) => r.id);
+  const texts = await storyTexts(ids, now);
+  const needOrigin = ids.filter((id) => {
+    const t = texts.get(id);
+    return !t?.digest && !t?.summary;
+  });
+  const origins = needOrigin.length ? await storyOriginSummaries(needOrigin, now) : new Map<number, string>();
+  const needed = new Set<string>();
+  for (const r of rows) {
+    const t = texts.get(r.id);
+    const excerptText = origins.get(r.id) ?? null;
+    for (const copy of storyAtomicTexts({ title: r.title, digest: t?.digest ?? null, summary: t?.summary ?? null, excerpt: excerptText ? { text: excerptText } : null })) {
+      if (needsEnglish(copy)) needed.add(copy);
+    }
+  }
+  const enMap = needed.size ? await englishOf(needed) : new Map<string, string>();
+  const ready: EnStoryArchiveItem[] = [];
+  for (const r of rows) {
+    const t = texts.get(r.id);
+    const excerptText = origins.get(r.id) ?? null;
+    const atomic = storyAtomicTexts({ title: r.title, digest: t?.digest ?? null, summary: t?.summary ?? null, excerpt: excerptText ? { text: excerptText } : null });
+    if (!areTextsReady(atomic, enMap)) continue;
+    const enTitle = enMap.get(r.title) ?? r.title;
+    if (needsEnglish(enTitle)) continue;
+    const rawSummary = t?.digest ?? t?.summary ?? excerptText ?? null;
+    const enSummary = rawSummary ? (enMap.get(rawSummary) ?? rawSummary) : null;
+    if (enSummary && needsEnglish(enSummary)) continue;
+    ready.push({
+      row: r,
+      title: enTitle,
+      summary: cardText(enSummary, 600),
+      latestAt: effectiveStoryLatestAt(r, t),
+    });
+  }
+  return ready;
+}
+
+const enStoriesArchiveIndex = cached(() => readEnStoriesArchiveIndex(new Date()), {
+  freshMs: 3 * 60_000, maxStaleMs: 5 * 60_000, listenHealthy: isCacheNotifyConnected,
+});
+
+/** Paginated archive of atomically EN-ready multi-source stories for /en/stories. */
+export async function loadStoriesArchiveEn(page: number, now?: Date): Promise<StoriesArchiveResponse | null> {
+  if (!Number.isInteger(page) || page < 1) return null;
+  const ready = now ? await readEnStoriesArchiveIndex(now) : await enStoriesArchiveIndex.get();
+  const pageCount = Math.max(1, Math.ceil(ready.length / STORIES_ARCHIVE_PAGE_SIZE));
+  if (page > pageCount) return null;
+  const at = now ?? new Date();
+  const slice = ready.slice((page - 1) * STORIES_ARCHIVE_PAGE_SIZE, page * STORIES_ARCHIVE_PAGE_SIZE);
+  const topicsMap = await storyTopicsByStoryId(slice.map((s) => s.row.id), at);
+  const entries: StoryArchiveEntry[] = slice.map((item) => ({
+    publicId: item.row.publicId,
+    title: item.title,
+    summary: item.summary,
+    status: archiveStoryStatus(item.latestAt, at.getTime()),
+    sourceCount: item.row.sourceCount,
+    reportCount: item.row.reportCount,
+    firstReportAt: item.row.firstReportAt?.toISOString() ?? null,
+    latestAt: item.latestAt?.toISOString() ?? null,
+    topics: (topicsMap.get(item.row.id) ?? []).map(topicLink),
+  }));
+  return {
+    entries,
+    page,
+    pageCount,
+    pageSize: STORIES_ARCHIVE_PAGE_SIZE,
+    total: ready.length,
+    latestAt: entries[0]?.latestAt ?? ready[0]?.latestAt?.toISOString() ?? null,
+  };
+}
+
+/** Last page of the English multi-source stories archive (always >= 1). */
+export async function storiesArchiveLastPageEn(now?: Date): Promise<number> {
+  const ready = now ? await readEnStoriesArchiveIndex(now) : await enStoriesArchiveIndex.get();
+  return Math.max(1, Math.ceil(ready.length / STORIES_ARCHIVE_PAGE_SIZE));
+}
+
+/** Atomic English copy fields for a report page (matching `front`, `issueTitle` and `reportTitle`). */
+export function reportAtomicTexts(r: ReportDetail): Array<string | null | undefined> {
+  const texts: Array<string | null | undefined> = [];
+  if (r.kind !== "daily") {
+    const defaultTitle = reportIssueName(SITE.name, r.kind, r.key);
+    if (r.title !== defaultTitle) texts.push(r.title);
+  }
+  if (r.kind === "daily") {
+    texts.push(r.lead?.title, r.lead?.leadParagraph);
+    if (!r.lead?.title?.trim()) {
+      const entries = new Set(r.sections.flatMap((s) => s.items.map((i) => i.itemId)));
+      const fallback = r.highlights.find((item) => item.available && entries.has(item.itemId));
+      if (fallback) texts.push(fallback.title, fallback.summary);
+    }
+  } else {
+    const composed = (r as ReportDetail & { [COMPOSED_OVERVIEW]?: ComposedOverview })[COMPOSED_OVERVIEW];
+    if (composed) {
+      texts.push(r.lead?.title, ...composed.named.map((n) => n.title));
+    } else {
+      texts.push(r.lead?.title, r.overview);
+    }
+  }
+  return texts;
 }

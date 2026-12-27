@@ -28,9 +28,6 @@ import { defineServerModule, installModules } from "@aihot/backend/modules";
 import { forwardFeedbackToFeishu, forwardPendingFeedback, moduleHandlesFeedback, sitePath, sniffImageType, submitFeedback, FeedbackRejected, feedbackSourceHash, feedbackEmailKey } from "@aihot/backend/operations/feedback";
 import { dailyRetention } from "@aihot/backend/operations/retention";
 import { buildApp } from "../apps/api/src/app.ts";
-import { registerAdmin } from "../apps/api/src/routes/admin.ts";
-import { ADMIN } from "@aihot/site";
-import { passwordLogin, SESSION_COOKIE } from "@aihot/backend/admin/auth";
 
 function disableFeedbackForwarding(t: TestContext) {
   const previous = process.env.FEISHU_INTERNAL_ENABLED;
@@ -318,6 +315,80 @@ test("a report from a page a module takes itself stays out of the chat; its scre
   }
 });
 
+test("a module's feedbackGuard protects valid reports from model auto-drop, settles clear spam at zero model cost, and defers ambiguous ones", async () => {
+  pointModels(MODEL_URL, ["qwen3.7-flash"]);
+  const previousModelCalls = process.env.MODEL_CALLS_ENABLED;
+  process.env.MODEL_CALLS_ENABLED = "true";
+  installModules([defineServerModule({
+    name: "deals",
+    feedbackPages: ["/deals"],
+    feedbackGuard: ({ content, hasScreenshot }) => {
+      if (hasScreenshot || /免费|额度/.test(content)) return { action: "keep" };
+      if (/^test$|ref=/.test(content.trim())) return { action: "spam", reason: "自动识别为无效推广" };
+      return null;
+    },
+  })]);
+  try {
+    const queue = async (content: string, pageUrl: string | null, screenshot = false) => {
+      delete process.env.FEISHU_INTERNAL_ENABLED;
+      const { id } = await submitFeedback({
+        content,
+        pageUrl,
+        ...(screenshot ? { screenshot: { mime: "image/png", data: await sharp({ create: { width: 4, height: 4, channels: 3, background: { r: ++n % 255, g: 50, b: 90 } } }).png().toBuffer() } } : {}),
+        ip: `198.51.100.${180 + (++n % 60)}`,
+        userAgent: "Firefox",
+      });
+      process.env.FEISHU_INTERNAL_ENABLED = "true";
+      await olderBy(id, "10 minutes");
+      return id;
+    };
+    const rowOf = async (id: number) =>
+      (await sql<{ status: string; kind: string | null; note: string | null; forward_error: string | null; screenshot_key: string | null }[]>`
+        SELECT status, kind, note, forward_error, screenshot_key FROM feedback WHERE id = ${id}`)[0]!;
+
+    // Even when the model would falsely mark everything as noise, protected reports survive without calling the model.
+    model.noise = true;
+    const keptText = await queue(`新平台免费送额度 ${T}`, "/deals");
+    const keptShot = await queue(`111 ${T}`, "/deals", true);
+    const autoSpam = await queue(`https://example.test/signup?ref=spam-${T}`, "/deals");
+    await forwardPendingFeedback();
+    const skippedReceipts = await sql<{ subject: string }[]>`
+      SELECT subject FROM receipts WHERE purpose = 'judge_feedback'
+        AND subject IN (${`feedback:${keptText}`}, ${`feedback:${keptShot}`}, ${`feedback:${autoSpam}`})`;
+    assert.deepEqual([...skippedReceipts], [], "deterministic keep and spam verdicts skip the noise model entirely");
+
+    const rKeptText = await rowOf(keptText);
+    assert.deepEqual([rKeptText.status, rKeptText.forward_error], ["new", null], "protected text stays open");
+    const rKeptShot = await rowOf(keptShot);
+    assert.deepEqual([rKeptShot.status, rKeptShot.forward_error, rKeptShot.screenshot_key], ["new", null, `feishu:img_${T}`], "protected screenshot uploads and stays open");
+    const rSpam = await rowOf(autoSpam);
+    assert.deepEqual([rSpam.status, rSpam.kind, rSpam.forward_error], ["spam", "other", null], "unambiguous spam settles automatically");
+    assert.match(rSpam.note!, /自动识别为无效推广/);
+    const [logged] = await sql<{ actor: string; reason: string }[]>`SELECT actor, reason FROM audit_log WHERE subject = ${`feedback:${autoSpam}`} AND action = 'feedback.update'`;
+    assert.deepEqual({ ...logged }, { actor: "feedback-auto", reason: "自动识别为无效推广" });
+
+    // Ambiguous report on /deals falls through to the noise model as before.
+    const ambiguous = await queue(`看不出是什么 ${T}`, "/deals");
+    await forwardPendingFeedback();
+    const ambiguousReceipts = await sql<{ status: string }[]>`
+      SELECT status FROM receipts WHERE purpose = 'judge_feedback' AND subject = ${`feedback:${ambiguous}`}`;
+    assert.deepEqual(ambiguousReceipts.map((r) => r.status), ["completed"], "null verdict falls through to the model");
+    assert.equal((await rowOf(ambiguous)).status, "spam");
+    assert.match((await rowOf(ambiguous)).note!, /模型判断没有内容/);
+
+    // Other pages are unaffected by /deals's guard.
+    const elsewhere = await queue(`https://example.test/signup?ref=other-${T}`, "/other");
+    model.noise = false;
+    await forwardPendingFeedback();
+    assert.equal((await rowOf(elsewhere)).status, "new");
+    assert.ok(sentFor(elsewhere));
+  } finally {
+    installModules([]);
+    if (previousModelCalls === undefined) delete process.env.MODEL_CALLS_ENABLED;
+    else process.env.MODEL_CALLS_ENABLED = previousModelCalls;
+  }
+});
+
 /** Handles one feedback as the admin would: against the version it was read at. */
 async function handle(id: number, change: { status?: string; kind?: string | null; idea?: string | null; note?: string | null }) {
   const [row] = (await listFeedback({ id })).rows;
@@ -372,32 +443,7 @@ test("an unknown kind, an idea outside a suggestion and a stale version are refu
   const [row] = (await listFeedback({ id })).rows;
   assert.deepEqual([row!.kind, row!.idea], ["question", null], "a feedback that is no longer a suggestion leaves the pool");
   assert.ok(!(await listFeedback({ kind: "suggestion" })).ideas.some((i) => i.idea === `千问上榜 ${T}`));
-});
-
-test("the admin page filters by kind and idea and edits both through the API", async () => {
-  const app = await buildApp();
-  // The engine's admin API, which a site without admin pages does not mount.
-  if (!ADMIN) registerAdmin(app);
-  const originalPassword = config.adminPassword;
-  config.adminPassword = "feedback-handling-test-password";
-  try {
-    const { token } = await passwordLogin(config.adminPassword, "/admin", "test");
-    const cookie = `${SESSION_COOKIE}=${token}`;
-    const headers = { cookie, "x-csrf-token": (await app.inject({ method: "GET", url: "/api/admin/me", headers: { cookie } })).json().csrf };
-    const idea = `动态下面能评论 ${T}`;
-    const { id } = await ask("想在每条动态下面评论", "198.51.100.31");
-    const version = new Date((await listFeedback({ id })).rows[0]!.updated_at).toISOString();
-    const edited = await app.inject({ method: "PATCH", url: `/api/admin/feedback/${id}`, headers, payload: { kind: "suggestion", idea, version } });
-    assert.equal(edited.statusCode, 200, edited.body);
-    const listed = await app.inject({ method: "GET", url: `/api/admin/feedback?kind=suggestion&idea=${encodeURIComponent(idea)}`, headers: { cookie } });
-    assert.deepEqual(listed.json().rows.map((r: { id: number }) => r.id), [id]);
-    assert.deepEqual(listed.json().ideas.find((i: { idea: string }) => i.idea === idea)?.people, 1);
-    const bugs = await app.inject({ method: "GET", url: "/api/admin/feedback?kind=bug", headers: { cookie } });
-    assert.ok(!bugs.json().rows.some((r: { id: number }) => r.id === id));
-  } finally {
-    config.adminPassword = originalPassword;
-    await app.close();
-  }
+  assert.ok(!(await listFeedback({ kind: "bug" })).rows.some((r) => r.id === id));
 });
 
 // Repeated or flooding submissions are paused for a while; real corrections and changed reports stay
@@ -575,24 +621,13 @@ test("email moderation does not block shared domains, anonymous security reports
   assert.ok((await submitFeedback({ ...forged, ip: "203.0.113.238", content: "the real reader's security report" })).id);
 });
 
-test("the authenticated moderation API enforces the pause on multipart submissions for both hosts", async t => {
+test("email moderation enforces the pause on multipart submissions for both hosts until released", async t => {
   disableFeedbackForwarding(t);
   const app = await buildApp();
-  // The engine's admin API, which a site without admin pages does not mount.
-  if (!ADMIN) registerAdmin(app);
-  const originalPassword = config.adminPassword;
-  config.adminPassword = "feedback-moderation-test-password";
   try {
     const input = { content: "confirmed multipart abuse", email: "multipart-abuse@example.com", ip: "203.0.113.239", userAgent: "Firefox" };
     const { id } = await submitFeedback(input);
-    const payload = { feedbackId: id, reason: "confirmed repeated abuse" };
-    assert.equal((await app.inject({ method: "POST", url: "/api/admin/feedback-bans", payload })).statusCode, 401);
-    const { token } = await passwordLogin(config.adminPassword, "/admin", "test");
-    const cookie = `${SESSION_COOKIE}=${token}`;
-    const me = await app.inject({ method: "GET", url: "/api/admin/me", headers: { cookie } });
-    const headers = { cookie, "x-csrf-token": me.json().csrf };
-    assert.equal((await app.inject({ method: "POST", url: "/api/admin/feedback-bans", headers: { cookie }, payload })).statusCode, 403);
-    assert.equal((await app.inject({ method: "POST", url: "/api/admin/feedback-bans", headers, payload })).statusCode, 204);
+    await banFeedbackEmail(id, "confirmed repeated abuse", "test");
     const form = new FormData();
     form.set("email", input.email.toUpperCase());
     form.set("content", "changing network and browser");
@@ -606,11 +641,9 @@ test("the authenticated moderation API enforces the pause on multipart submissio
       assert.equal(response.headers["cache-control"], "no-store");
     }
     assert.equal((await sql`SELECT 1 FROM feedback WHERE lower(email)=${input.email}`).length, 1);
-    const released = await app.inject({ method: "DELETE", url: `/api/admin/feedback-bans/${encodeURIComponent(feedbackEmailKey(input.email))}`, headers: { ...headers, "content-type": "application/json" }, payload: {} });
-    assert.equal(released.statusCode, 204, released.body);
+    await unbanSource(feedbackEmailKey(input.email), "test");
     assert.ok((await submitFeedback({ ...input, ip: "203.0.113.240" })).id);
   } finally {
-    config.adminPassword = originalPassword;
     await app.close();
   }
 });

@@ -3,7 +3,7 @@
 // Secrets are test values set here, never real credentials; paid providers are pointed at local stubs
 // by the tests that need them, and the push valves stay off. npm test gives each database test file its own copy of
 // the database (databases.ts).
-import { createHash } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import http from "node:http";
 import { beijingAt } from "@aihot/contracts/time";
 import { EDITION_TIMES } from "@aihot/site";
@@ -28,8 +28,8 @@ process.env.COLLECT_ENABLED ??= "true";
 // preset here; tests/default-model.test.ts covers the default.
 const STEP_MODELS: Record<string, [env: string, model: string]> = {
   prefilter: ["PREFILTER_MODEL", "qwen3.7-flash"], score: ["SCORE_MODEL", "glm-5.3-flash-selection"], understand: ["UNDERSTAND_MODEL", "glm-5.3-flash"],
-  summarize: ["SUMMARIZE_MODEL", "deepseek-flash"], structure: ["STRUCTURE_MODEL", "qwen3.8-flash"], group: ["GROUP_MODEL", "deepseek-flash"],
-  groupReview: ["GROUP_REVIEW_MODEL", "mimo-v2.6-flash"], digest: ["DIGEST_MODEL", "deepseek-flash"], report: ["REPORT_MODEL", "deepseek-flash"],
+  summarize: ["SUMMARIZE_MODEL", "deepseek-flash"], structure: ["STRUCTURE_MODEL", "deepseek-flash"], group: ["GROUP_MODEL", "deepseek-flash"],
+  digest: ["DIGEST_MODEL", "deepseek-flash"], report: ["REPORT_MODEL", "deepseek-flash"],
   translate: ["TRANSLATE_MODEL", "deepseek-flash"], wording: ["WORDING_MODEL", "deepseek-flash"], feedback: ["FEEDBACK_MODEL", "qwen3.7-flash"],
 };
 for (const [step, [env, model]] of Object.entries(STEP_MODELS)) if (!DEFAULTS[step]) process.env[env] ??= model;
@@ -72,17 +72,21 @@ export async function stub(answer: (hit: number, req: { url: string; body: strin
 
 /**
  * The embeddings provider as a stub of its own (DASHSCOPE_BASE_URL), so chat stubs count only their
- * calls. A text's vector marks the pairs of adjacent characters it contains, hashed into the model's
- * 1,024 dimensions: texts that share wording come out close, texts that share none do not.
+ * calls. A text's vector marks the pairs of adjacent characters it contains, hashed into the requested
+ * dimensions (default 256): texts that share wording come out close, texts that share none do not.
  */
 export async function embeddingsStub() {
-  const vector = (text: string) => {
-    const out = Array<number>(1024).fill(0);
+  const vector = (text: string, dims: number) => {
+    const out = Array<number>(dims).fill(0);
     const chars = [...text.replace(/\s+/g, "")];
-    for (let i = 0; i + 1 < chars.length; i++) out[createHash("sha256").update(chars[i]! + chars[i + 1]!).digest().readUInt16BE(0) % 1024] = 1;
+    for (let i = 0; i + 1 < chars.length; i++) out[createHash("sha256").update(chars[i]! + chars[i + 1]!).digest().readUInt16BE(0) % dims] = 1;
     return out;
   };
-  const server = await stub((_hit, req) => ({ data: (JSON.parse(req.body).input as string[]).map((text, index) => ({ index, embedding: vector(text) })) }));
+  const server = await stub((_hit, req) => {
+    const body = JSON.parse(req.body) as { input: string[]; dimensions?: number };
+    const dims = Number(body.dimensions ?? 256);
+    return { data: body.input.map((text, index) => ({ index, embedding: vector(text, dims) })) };
+  });
   process.env.DASHSCOPE_BASE_URL = `${server.url}/v1`;
   process.env.DASHSCOPE_API_KEY = "test-key";
   return server;
@@ -108,8 +112,8 @@ export function gate<T = void>() {
   return { promise, open };
 }
 
-/** A short unique tag for the rows a test creates. */
-export const tag = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+/** A short unique tag for the rows a test creates. Letters only: tags end up in article text, where "2b" reads as an amount (editorial/figures.ts). */
+export const tag = () => Array.from({ length: 13 }, () => String.fromCharCode(97 + randomInt(26))).join("");
 
 /** `seconds` after the site's edition time of a report kind on a Beijing date (EDITION_TIMES), so tests follow the site's schedule. */
 export const editionAt = (kind: keyof typeof EDITION_TIMES, date: string, seconds = 0) => new Date(beijingAt(date, EDITION_TIMES[kind]).getTime() + seconds * 1000);

@@ -2,18 +2,18 @@
 import { Readability } from "@mozilla/readability";
 import { parseHTML } from "linkedom";
 import { assertPageContent, contentDocument, UnavailablePageError } from "../lib/page-content.ts";
-import { stripTags } from "../lib/text.ts";
+import { htmlBlockText, stripTags } from "../lib/text.ts";
 import { isVideoPageUrl } from "../lib/video-url.ts";
 import { articleUtcOffset, readPublicationDate, type PublicationDate } from "../sources/dates.ts";
 import type { SourceRow } from "../sources/types.ts";
-import { sanitizeBody, trimTrailingChrome } from "./sanitize.ts";
+import { sanitizeBody, srcsetCandidates, trimTrailingChrome, widestCandidate } from "./sanitize.ts";
 import { declaredCover, hasPicture, type Cover } from "./cover.ts";
 
 export interface ExtractedBody {
   html: string;
   text: string;
   images: Array<{ kind: "image"; url: string; width: number | null; height: number | null }>;
-  via: "readability" | "jina" | "text";
+  via: "readability" | "jina" | "text" | "markdown";
   /** The page's publication metadata; neither modification time nor dates mentioned in its prose. */
   publishedAt?: Date | null;
   publicationTime?: string | null;
@@ -22,6 +22,18 @@ export interface ExtractedBody {
    * the body where it is shown. A caller that fetched the page checks it against the site's own (articleCover).
    */
   cover?: Cover | null;
+}
+
+/** Extracts up to 12 `<img src>` entries from sanitized article HTML. */
+export function extractBodyImages(clean: string): ExtractedBody["images"] {
+  const images: ExtractedBody["images"] = [];
+  for (const m of clean.matchAll(/<img\b[^>]*\bsrc="([^"]+)"[^>]*>/gi)) {
+    const w = /\bwidth="(\d+)"/.exec(m[0]);
+    const h = /\bheight="(\d+)"/.exec(m[0]);
+    images.push({ kind: "image", url: m[1]!.replace(/&amp;/g, "&"), width: w ? Number(w[1]) : null, height: h ? Number(h[1]) : null });
+    if (images.length >= 12) break;
+  }
+  return images;
 }
 
 export const MIN_BODY_CHARS = 200;
@@ -69,7 +81,7 @@ export function isSignInRedirect(asked: string, landed: string): boolean {
 }
 
 /** Restore only completed React streaming boundaries, without evaluating any page script. */
-function settleStreamedContent(document: ReturnType<typeof parseHTML>["document"]) {
+export function settleStreamedContent(document: ReturnType<typeof parseHTML>["document"]) {
   for (const script of document.querySelectorAll("script:not([src])")) {
     const type = script.getAttribute("type")?.toLowerCase();
     if (type && type !== "text/javascript" && type !== "application/javascript") continue;
@@ -300,10 +312,15 @@ export function pagePublicationDate(document: Doc, utcOffset?: string): Publicat
   return day ?? { publishedAt: null, publicationTime: null };
 }
 
+/** What a page without an article showed. `menuOnly`: it was read, and its longest text is the site's own menu. */
+export interface PageFindings {
+  menuOnly?: boolean;
+}
+
 /** The page's article, read under its source's rules (pageRules); null for an error page or no article. */
-export function readable(html: string, url: string, rules: PageRules = {}): ExtractedBody | null {
+export function readable(html: string, url: string, rules: PageRules = {}, found: PageFindings = {}): ExtractedBody | null {
   if (isVideoPageUrl(url)) return null;
-  try { return readableDocument(contentDocument(html), url, rules); }
+  try { return readableDocument(contentDocument(html), url, rules, found); }
   catch (error) {
     if (error instanceof UnavailablePageError) return null;
     throw error;
@@ -441,7 +458,7 @@ function addressesIn(el: El, names: string[]): string[] {
   return images.flatMap((img) => names.flatMap((name) => {
     const value = img.getAttribute(name)?.trim() ?? "";
     // A data: URI holds commas of its own; only a srcset lists addresses separated by them.
-    return name.endsWith("srcset") ? value.split(",").map((entry: string) => entry.trim().split(/\s+/)[0] ?? "") : [value];
+    return name.endsWith("srcset") ? srcsetCandidates(value).map((c) => c.url) : [value];
   })).filter((address) => address && !/^data:/i.test(address));
 }
 /** Every address an image shows, or loads once a script runs. */
@@ -473,12 +490,13 @@ function repairedAddress(img: El): string | null {
 
 /**
  * The addresses a stored body keeps for an image: the lazy address sanitizeBody puts in src (data-src,
- * data-original), its src, or the one Readability's lazy-image repair gives it. A srcset is not kept.
+ * data-original, the widest of data-srcset), its src, or the one Readability's lazy-image repair gives it.
+ * A srcset is not kept.
  */
 function keptAddresses(el: El): string[] {
   const img = el.localName === "img" ? el : el.querySelector("img");
   if (!img) return [];
-  const kept = addressesIn(img, ["data-src", "data-original", "src"]);
+  const kept = [...addressesIn(img, ["data-src", "data-original"]), widestCandidate(img.getAttribute("data-srcset") ?? undefined), ...addressesIn(img, ["src"])].filter(Boolean);
   if (kept.length) return kept;
   const repaired = repairedAddress(img);
   return repaired ? [repaired] : [];
@@ -730,8 +748,22 @@ function dropLayoutClasses(document: Doc) {
   }
 }
 
+/** The words of what a page marks as its navigation. */
+const menuWords = (document: Doc) => [...document.querySelectorAll("nav, [role=navigation]")].map((el) => words(el.textContent ?? "")).join(" ");
+
+/**
+ * Whether a body is the site's menu: most of it stands in the page's navigation. A page with hardly any text of its
+ * own (a release that is still only a tag) has no paragraph for Readability to start from: it takes the whole page,
+ * and drops its rules against menus when they leave too little text. Such a body is refused whole; a menu that leaks
+ * into an article is not cut out here.
+ */
+function isMenu(html: string, text: string, menu: string): boolean {
+  const own = htmlBlockText(html).split("\n").filter((line) => !menu.includes(words(line))).join(" ");
+  return own.length * 2 < text.length;
+}
+
 /** readable() on a page already parsed and checked (contentDocument). Readability changes the document. */
-export function readableDocument(document: Doc, url: string, rules: PageRules = {}): ExtractedBody | null {
+export function readableDocument(document: Doc, url: string, rules: PageRules = {}, found: PageFindings = {}): ExtractedBody | null {
   if (isVideoPageUrl(url)) return null;
   const date = pagePublicationDate(document, rules.utcOffset);
   const declared = declaredCover(document, url);
@@ -758,22 +790,20 @@ export function readableDocument(document: Doc, url: string, rules: PageRules = 
   unwrapFigureBoxes(document);
   // A document theme is not an article candidate: names such as "header-dark" can discard the root.
   document.documentElement.removeAttribute("class");
+  const menu = menuWords(document);
   const article = new Readability(document as unknown as ConstructorParameters<typeof Readability>[0], { charThreshold: MIN_BODY_CHARS, keepClasses: false }).parse();
   if (!article?.content) return null;
   const clean = trimTrailingChrome(sanitizeBody(withoutScreenReaderLinkText(article.content), url));
   const text = stripTags(clean);
   if (text.length < MIN_BODY_CHARS) return null;
+  if (isMenu(clean, text, menu)) {
+    found.menuOnly = true;
+    return null;
+  }
   try { assertPageContent(article.title ?? "", text); }
   catch (error) {
     if (error instanceof UnavailablePageError) return null;
     throw error;
   }
-  const images: ExtractedBody["images"] = [];
-  for (const m of clean.matchAll(/<img\b[^>]*\bsrc="([^"]+)"[^>]*>/gi)) {
-    const w = /\bwidth="(\d+)"/.exec(m[0]);
-    const h = /\bheight="(\d+)"/.exec(m[0]);
-    images.push({ kind: "image", url: m[1]!.replace(/&amp;/g, "&"), width: w ? Number(w[1]) : null, height: h ? Number(h[1]) : null });
-    if (images.length >= 12) break;
-  }
-  return { html: clean, text, images, via: "readability", ...date, cover: hasPicture(clean) ? null : declared };
+  return { html: clean, text, images: extractBodyImages(clean), via: "readability", ...date, cover: hasPicture(clean) ? null : declared };
 }

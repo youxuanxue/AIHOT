@@ -19,14 +19,14 @@ import { completeReceipt, failureKind, providerContentRefused, rejectReceivedRes
 import { collapseWhitespace, htmlBlockText, isChineseText, mergeDistinctText } from "../lib/text.ts";
 import { isEmptyOrLinkOnly, quotedTweetIdSql, xArticleBody } from "../content/posts.ts";
 import { sha256 } from "../lib/ids.ts";
-import { modelFor } from "./models.ts";
+import { modelRoute } from "./models.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import { promptText, promptVersion } from "./prompts.ts";
 import { editorialPolicy, emit } from "../modules.ts";
-import { republishTx } from "../publication/publish.ts";
+import { refreshShownMedia, republishTx } from "../publication/publish.ts";
 
 export const TRANSLATE_PROMPT_VERSION = promptVersion("translate-body", "translate-body-retry", "translate-post");
-const BATCH_CHARS = 3500;
+const BATCH_CHARS = 10_000;
 /** Longer bodies (as sent to the model) get their first part translated and are marked incomplete. */
 const MAX_CHARS = 60_000;
 /** X posts shorter than this carry their meaning in the Chinese title and summary. */
@@ -78,10 +78,10 @@ interface BatchTranslation {
 }
 
 async function translateBatch(articleId: string, revision: number, index: number, parts: string[], system: string, attemptTag?: string): Promise<BatchTranslation> {
-  const model = await modelFor("translate");
+  const route = await modelRoute("translate");
   shutdownSignal.signal.throwIfAborted();
   const res = await chatJson({
-    model,
+    ...route,
     purpose: "translate_body",
     subject: `article:${articleId}@${revision}#${index}`,
     promptVersion: TRANSLATE_PROMPT_VERSION,
@@ -200,7 +200,7 @@ async function suppressFromTranslation(articleId: string, revision: number, rece
   });
 }
 
-export async function translateArticle(articleId: string, expectedRevision?: number, concurrency = 3, signal = shutdownSignal.signal): Promise<TranslateResult> {
+export async function translateArticle(articleId: string, expectedRevision?: number, concurrency = 3, signal: AbortSignal = shutdownSignal.signal): Promise<TranslateResult> {
   const [row] = await sql<{ revision: number; channel: string; language: string | null; body_html: string | null; body_text: string | null; x_post: { text?: string } | null; x_article: { title?: string; text?: string; html?: string } | null; title: string; selected: boolean; body_mode: string; visibility: string }[]>`
     SELECT a.revision, p.channel, a.language, a.body_html, a.body_text, a.x_post, a.x_article, p.title, p.selected, p.body_mode, p.visibility
     FROM publications p JOIN articles a ON a.id = p.article_id WHERE p.article_id = ${articleId}
@@ -244,7 +244,7 @@ export async function translateArticle(articleId: string, expectedRevision?: num
     const [t] = translated.translations;
     if (!t) return unusable(translated.receiptIds, "translation did not line up");
     if (reviewer) {
-      const verdict = await reviewer({ subject: `article:${articleId}@${row.revision}`, title: row.title, sourceText: text, translatedText: t });
+      const verdict = await reviewer({ subject: `article:${articleId}@${row.revision}`, title: row.title, sourceText: text, translatedText: t, sourceReviewed: true });
       const allReceipts = [...translated.receiptIds, ...(verdict.receiptIds ?? [])];
       if (!verdict.allow) {
         const suppressed = await suppressFromTranslation(articleId, row.revision, allReceipts, verdict.reason ?? "original suppressed");
@@ -321,7 +321,7 @@ export async function translateArticle(articleId: string, expectedRevision?: num
   const translatedText = cheerio.load(html, null, false).root().text().trim();
   if (reviewer) {
     const reviewTranslatedText = mergeDistinctText(htmlBlockText(html), translatedText);
-    const verdict = await reviewer({ subject: `article:${articleId}@${row.revision}`, title: row.title, sourceText, translatedText: reviewTranslatedText });
+    const verdict = await reviewer({ subject: `article:${articleId}@${row.revision}`, title: row.title, sourceText, translatedText: reviewTranslatedText, sourceReviewed: true });
     receiptIds.push(...(verdict.receiptIds ?? []));
     if (!verdict.allow) {
       const suppressed = await suppressFromTranslation(articleId, row.revision, receiptIds, verdict.reason ?? "original suppressed");
@@ -354,7 +354,10 @@ async function store(articleId: string, revision: number, title: string, html: s
         AND (translations.revision, translations.title, translations.body_html, translations.body_text, translations.complete, translations.origin)
           IS DISTINCT FROM (EXCLUDED.revision, EXCLUDED.title, EXCLUDED.body_html, EXCLUDED.body_text, EXCLUDED.complete, EXCLUDED.origin)
       RETURNING article_id`;
-    if (changed.length) await emit("articleChanged", { id: articleId, kind: "body", reason: "body translation" }, tx);
+    if (changed.length) {
+      await refreshShownMedia(tx, articleId);
+      await emit("articleChanged", { id: articleId, kind: "body", reason: "body translation" }, tx);
+    }
     for (const receiptId of new Set(receiptIds)) await completeReceipt(tx, receiptId);
   });
 }
@@ -434,7 +437,7 @@ export async function translateQuotes(opts: { days?: number; limit?: number; bud
       origin = "model";
       try {
         const res = await chatJson({
-          model: await modelFor("translate"), purpose: "translate_quoted", subject: `quote:${r.tweet_id}`, promptVersion: TRANSLATE_PROMPT_VERSION,
+          ...(await modelRoute("translate")), purpose: "translate_quoted", subject: `quote:${r.tweet_id}`, promptVersion: TRANSLATE_PROMPT_VERSION,
           system: SYSTEM_POST, user: JSON.stringify({ segments: [r.text] }), schema: Output, temperature: 0.2,
           maxTokens: Math.min(4000, Math.ceil(r.text.length * 1.5) + 200), timeoutMs: 120_000,
         });

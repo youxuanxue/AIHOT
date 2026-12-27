@@ -2,15 +2,15 @@
 // manifest, the OpenAPI document), icons, the IndexNow key and the about page's contact codes.
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { createHash } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { EDITION_TIMES, SITE } from "@aihot/site";
+import { ENGLISH } from "@aihot/contracts/english";
 import { CONTACT_ALIASES, PUBLIC_INTERFACE_VERSION, robotsForReaders, STANDARD_ROOT_ICONS } from "@aihot/contracts/http-policy";
 import { PUBLIC_API_CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
 import { REPO_ROOT, config } from "@aihot/backend/config";
-import { applyPublicHeaders, etagMatches, sendTextWithEtag } from "../http/respond.ts";
+import { applyPublicHeaders, etagMatches, sendTextWithEtag, weakEtag } from "../http/respond.ts";
 import { loadSitemap } from "@aihot/backend/publication/sitemap";
-import { llmsTxt, loadLlmsAvailability } from "@aihot/backend/publication/llms";
+import { llmsTxt, llmsTxtEn, loadLlmsAvailability } from "@aihot/backend/publication/llms";
 import { loadContact } from "@aihot/backend/site/contact";
 
 const PUBLIC = path.join(REPO_ROOT, "site/public");
@@ -70,8 +70,6 @@ interface Entry {
   etag: string;
 }
 
-const etagOf = (body: Buffer) => `W/"${createHash("sha256").update(body).digest("hex").slice(0, 16)}"`;
-
 const fileCache = new Map<string, Entry & { mtime: number }>();
 
 /** A file's bytes and ETag, read again when it changes; `fill` fills in a public file's placeholders. */
@@ -82,7 +80,7 @@ async function loadFile(file: string, fill = false): Promise<Entry> {
   let body = await readFile(file);
   if (fill && body.includes("{{")) body = Buffer.from(fillPlaceholders(body.toString("utf8"), /\.(json|webmanifest)$/.test(file)));
   if (file === path.join(PUBLIC, "robots.txt")) body = Buffer.from(robotsForReaders(body.toString("utf8")));
-  const entry = { body, etag: etagOf(body), mtime: s.mtimeMs };
+  const entry = { body, etag: weakEtag(null, body), mtime: s.mtimeMs };
   fileCache.set(file, entry);
   return entry;
 }
@@ -131,6 +129,14 @@ export function registerStatic(app: FastifyInstance) {
     return sendTextWithEtag(req, reply, text, { etagPrefix: "llms", cacheControl: "public, max-age=300, must-revalidate", contentType: "text/plain; charset=utf-8" });
   });
 
+  if (ENGLISH) {
+    app.get("/en/llms.txt", async (req, reply) => {
+      const text = llmsTxtEn(await loadLlmsAvailability());
+      applyPublicHeaders(reply, { cors: false });
+      return sendTextWithEtag(req, reply, text, { etagPrefix: "en-llms", cacheControl: "public, max-age=300, must-revalidate", contentType: "text/plain; charset=utf-8" });
+    });
+  }
+
   // The site's public files (site/public/), placeholders filled in; one the site does not have is a 404.
   app.get("/robots.txt", (req, reply) => sendFile(req, reply, path.join(PUBLIC, "robots.txt"), { cacheControl: "public, max-age=3600", fill: true }));
   app.get("/.well-known/security.txt", (req, reply) => sendFile(req, reply, path.join(PUBLIC, ".well-known/security.txt"), { cacheControl: "public, max-age=86400", fill: true }));
@@ -140,7 +146,8 @@ export function registerStatic(app: FastifyInstance) {
 
   // IndexNow proves the key by a file at the site root named after it (INDEXNOW_KEY).
   if (config.indexNowKey) {
-    const key: Entry = { body: Buffer.from(config.indexNowKey), etag: etagOf(Buffer.from(config.indexNowKey)) };
+    const body = Buffer.from(config.indexNowKey);
+    const key: Entry = { body, etag: weakEtag(null, body) };
     app.get(`/${config.indexNowKey}.txt`, (req, reply) => sendEntry(req, reply, key, { type: TYPES[".txt"]!, cacheControl: "public, max-age=3600" }));
   }
 

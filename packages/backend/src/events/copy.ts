@@ -2,7 +2,8 @@ import type { Db } from "../db.ts";
 import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { collapseWhitespace } from "../lib/text.ts";
 import { editorialPolicy } from "../modules.ts";
-import { isAwaitingReview, isOriginalSuppressed } from "../publication/rules.ts";
+import { channelOf, isAwaitingReview, isOriginalSuppressed } from "../publication/rules.ts";
+import { activeEditorialIndex } from "./index.ts";
 
 /**
  * Reconciles stored fact/story titles, conditions and raw evidence quotes after an article's
@@ -11,8 +12,8 @@ import { isAwaitingReview, isOriginalSuppressed } from "../publication/rules.ts"
 export async function syncArticleEventCopyTx(tx: Db, articleId: string): Promise<void> {
   const sanitizer = editorialPolicy().sanitizeEventCopy;
   if (!sanitizer) return;
-  const [article] = await tx<{ revision: number; title: string; participation_mode: string }[]>`
-    SELECT a.revision, a.title, s.participation_mode
+  const [article] = await tx<{ revision: number; title: string; participation_mode: string; kind: string; has_x_post: boolean }[]>`
+    SELECT a.revision, a.title, s.participation_mode, s.kind, (a.x_post IS NOT NULL) AS has_x_post
     FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
   if (!article) return;
   const [analysis] = await tx<{ input_revision: number; title_zh: string | null; summary_zh: string | null; output: Record<string, any> | null }[]>`
@@ -37,17 +38,22 @@ export async function syncArticleEventCopyTx(tx: Db, articleId: string): Promise
 
   const f = override?.fields ?? {};
   const awaitingReview = isAwaitingReview({ participationMode: article.participation_mode, revision: article.revision, analysisRevision: analysis?.input_revision });
-  const suppressOriginal = isOriginalSuppressed({ awaitingReview, override, analysis, publishedSuppressOriginal: pub?.suppress_original })
+  const channel = channelOf(article.kind, article.has_x_post);
+  const suppressOriginal = isOriginalSuppressed({ awaitingReview, channel, override, analysis, publishedSuppressOriginal: pub?.suppress_original })
     || override?.visibility === "summary-only";
   const withdrawn = article.participation_mode === "isolated"
     || override?.visibility === "withdrawn"
     || (!override?.visibility && (analysis ? analysis.output?.withdrawn === true : pub?.visibility === "withdrawn"));
 
+  const dirtyFacts = new Set<number>();
   const dirtyStories = new Set<number>();
   if (suppressOriginal || withdrawn) {
     const cleared = await tx`UPDATE fact_articles SET evidence = NULL WHERE article_id = ${articleId} AND evidence IS NOT NULL`;
-    if (cleared.count) {
-      for (const m of memberships) if (m.story_id !== null) dirtyStories.add(Number(m.story_id));
+    if (cleared.count || withdrawn) {
+      for (const m of memberships) {
+        dirtyFacts.add(Number(m.fact_id));
+        if (m.story_id !== null) dirtyStories.add(Number(m.story_id));
+      }
     }
   }
 
@@ -99,6 +105,7 @@ export async function syncArticleEventCopyTx(tx: Db, articleId: string): Promise
             object = ${cleaned.object},
             updated_at = now()
         WHERE id = ${factId}`;
+      dirtyFacts.add(factId);
       if (m.story_id !== null && factEvidenceChanged) dirtyStories.add(Number(m.story_id));
     }
   }
@@ -132,7 +139,9 @@ export async function syncArticleEventCopyTx(tx: Db, articleId: string): Promise
     }
   }
 
+  for (const factId of dirtyFacts) activeEditorialIndex.invalidateFact(factId);
   for (const storyId of dirtyStories) {
+    activeEditorialIndex.invalidateStory(storyId);
     await enqueue(QUEUES.digest, { storyId }, { singletonKey: `story:${storyId}` }, tx);
   }
 }

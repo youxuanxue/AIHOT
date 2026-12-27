@@ -1,5 +1,5 @@
 import { REPORTS, SEO_TITLES, SITE } from "@aihot/site";
-import { ENGLISH } from "@aihot/contracts/english";
+import { ENGLISH, needsEnglish } from "@aihot/contracts/english";
 import { TOPIC_GROUP_EN } from "@aihot/industry/english";
 import { topicDefinition, topicName } from "@aihot/contracts/taxonomy";
 import { data, redirect, useLoaderData, useNavigation } from "react-router";
@@ -8,6 +8,8 @@ import type { TopicPage } from "@aihot/contracts/site";
 import { cachedPage, loadOr404, pagePathname } from "../lib/api.server";
 import { pageReuse } from "../lib/page-reuse";
 import { breadcrumbLd, pageMeta, titled, topicLd } from "../lib/seo";
+import { poolTabValue } from "@aihot/contracts/pool-filters";
+import { Link } from "../lib/link";
 import { DayList, Pagination } from "../features/feed/DayList";
 import { BrandMark } from "../components/BrandMark";
 import { EmptyState } from "../components/ui/Page";
@@ -18,7 +20,6 @@ import { PhoneBar } from "../components/shell/PhoneBar";
 import { navUp } from "../components/shell/nav";
 import type { Screen } from "../components/shell/screens";
 import type { TopicPagePart } from "../modules";
-import { loadParts } from "../site-modules";
 import { apiIn, localeOf, localizePath, pagePath, translator, useLocale, useT, type Locale } from "../lib/i18n";
 
 // Topics are reached from the topics page, as long as the site shows it.
@@ -27,20 +28,26 @@ export const handle: Screen = { home: UP.tab };
 export { pageHeaders as headers } from "../lib/api.server";
 export const { clientLoader, shouldRevalidate } = pageReuse<typeof loader>();
 
-/** Selected items of a topic: shared caches keep the page as long as its api answer (one minute). */
+/** Selected items of a topic: edge caches hold page 1 for an hour (purged on withdrawals) while browsers stay within 5 min. */
 export async function loader({ params, request }: Route.LoaderArgs) {
   const upstream = new Headers();
   if (/[\u0000-\u001f\u007f]/.test(params.slug)) throw data({ message: "not_found" }, { status: 404 });
   const page = params.page ? Number(params.page) : 1;
   if (params.page !== undefined && (!/^\d+$/.test(params.page) || page < 1)) throw data({ message: "not_found" }, { status: 404 });
   // Page 1 lives at the topic's own address (308), in the reader's language.
-  if (params.page === "1") throw redirect(localizePath(`/topics/${encodeURIComponent(params.slug)}`, localeOf(pagePathname(request))), 308);
-  const pageData = await loadOr404<TopicPage>(apiIn(`/topics/${encodeURIComponent(params.slug)}?page=${page}`, localeOf(pagePathname(request))), { responseHeaders: upstream, signal: request.signal });
-  // Page 1 is explicitly purged by ops.purge on withdrawals; page 2+ stays at 60 s.
-  return cachedPage(page === 1 ? 300 : 60, { data: pageData }, upstream);
+  const locale = localeOf(pagePathname(request));
+  const pageAt = (p: string) => localizePath(p === "1" ? `/topics/${encodeURIComponent(params.slug)}` : `/topics/${encodeURIComponent(params.slug)}/page/${p}`, locale);
+  if (params.page === "1") throw redirect(pageAt("1"), 308);
+  // A page past the end leads to the topic's last page for now (307): its pages shrink and grow back.
+  const pageData = await loadOr404<TopicPage>(apiIn(`/topics/${encodeURIComponent(params.slug)}?page=${page}`, locale), { responseHeaders: upstream, signal: request.signal, merged: pageAt });
+  // Page 1 and paginated pages are explicitly purged by ops.purge (/topics/) on withdrawals; browsers cap at BROWSER_MAX_SECONDS (300 s).
+  return cachedPage(page === 1 ? 3600 : 300, { data: pageData }, upstream);
 }
 
-const PARTS = await loadParts((m) => m.topicPage);
+// These parts are needed by both meta and the first render. Load them with the route module.
+const PARTS = Object.values(import.meta.glob<readonly { name: string; part: TopicPagePart }[]>(
+  "../../../../site/modules/web-topic.ts", { eager: true, import: "topicParts" },
+)).flat();
 
 type Part = TopicPagePart & { key: string; data: unknown };
 
@@ -60,9 +67,26 @@ function description(data: TopicPage, parts: Part[], locale: Locale): string {
   const { topic } = data;
   const t = translator(locale);
   let text = topicDefinition(topic.slug, topic.definition, locale);
-  const news = parts.flatMap((p) => p.news(p.data)).slice(0, 2).map((title) => title.replace(/[。.]$/u, "")).join(t("；", "; "));
-  // The headlines are Chinese: English says only when the topic last changed.
-  if (news && topic.latest) text = t(`${monthDay(beijingDate(topic.latest.at))}更新：${news}。${topic.definition}`, `Updated ${monthDay(beijingDate(topic.latest.at), Date.now(), "en")}. ${text}`);
+  const partHeadlines = parts.flatMap((p) => p.news(p.data));
+  const enHeadlines = locale === "en"
+    ? [...new Set([...partHeadlines, ...data.items.map((item) => item.title)])]
+      .map((title) => title.trim().replace(/[。.]$/u, ""))
+      .filter((title) => title && !needsEnglish(title))
+      .slice(0, 2)
+    : [];
+  const news = locale === "zh"
+    ? partHeadlines.slice(0, 2).map((title) => title.replace(/[。.]$/u, "")).join(t("；", "; "))
+    : enHeadlines.join("; ");
+  if (news && topic.latest) {
+    text = t(
+      `${monthDay(beijingDate(topic.latest.at))}更新：${news}。${topic.definition}`,
+      `Updated ${monthDay(beijingDate(topic.latest.at), Date.now(), "en")}: ${news}. ${text}`,
+    );
+  } else if (locale === "en" && news) {
+    text = `${news}. ${text}`;
+  } else if (locale === "en" && partHeadlines.length && topic.latest) {
+    text = `Updated ${monthDay(beijingDate(topic.latest.at), Date.now(), "en")}. ${text}`;
+  }
   return text.length > 150 ? `${text.slice(0, 149)}…` : text;
 }
 
@@ -156,6 +180,11 @@ export default function TopicRoute() {
                 <><span className="num font-semibold text-ink-2">{topic.poolTotal.toLocaleString("en-US")}</span> {topic.poolTotal === 1 ? "item" : "items"} total</>,
               )}
             </span>
+            {topic.group === "field" && (
+              <Link to={`/all?tab=${poolTabValue({ fields: [topic.slug] })}`} rel="nofollow" className="relative text-accent hover:underline touch:before:absolute touch:before:-inset-y-3 touch:before:inset-x-0">
+                {t("看该方向全部动态", "All news in this field")} <span aria-hidden="true">→</span>
+              </Link>
+            )}
           </p>
         </div>
         <div className="flex items-center gap-4 text-ui-caption text-ink-4">
@@ -183,7 +212,7 @@ export default function TopicRoute() {
           <EmptyState title={t("这个主题暂时还没有精选内容", "No top picks on this topic yet")} />
         </div>
       ) : (
-        <DayList items={items} tagTopics={data.tagTopics} currentTopicSlug={topic.slug} headerAside={<span className="num whitespace-nowrap">{t(
+        <DayList items={items} rows={data.rows} tagTopics={data.tagTopics} currentTopicSlug={topic.slug} headerAside={<span className="num whitespace-nowrap">{t(
           <>第 {first}–{last} 条<span className="hidden sm:inline"> · 共 {topic.total.toLocaleString("zh-CN")} 条</span></>,
           <>Items {first.toLocaleString("en-US")}–{last.toLocaleString("en-US")}<span className="hidden sm:inline"> of {topic.total.toLocaleString("en-US")}</span></>,
         )}</span>} />

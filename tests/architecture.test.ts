@@ -4,18 +4,34 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { assertNoViolations, sourceFiles, stripComments, topLevelCalls } from "./source-checks.ts";
+import { assertNoViolations, sourceFiles, stripComments, topLevelCalls, webFiles, type Violation } from "./source-checks.ts";
+import {
+  asyncProviderExports,
+  engineRetentionPrunedTables,
+  EPHEMERAL_TABLE_PATTERN,
+  moduleRetentionPrunedTables,
+  PAID_CALLS,
+  paidTransactionViolations,
+  pendingRemovalColumnWriteViolations,
+  pgBossScheduleViolations,
+  publicCacheViolations,
+  sharedFetchAndCircuitViolations,
+  unreceiptedFetchViolations,
+} from "./arch-guards.ts";
+import { LARGE_BLOB_COLUMN_PATTERN } from "../scripts/migration-safety.ts";
 import { presentationAssertions, rawLoaderPaths } from "./lesson-checks.ts";
 import { clockViolationsByFile } from "./test-clock.ts";
 import { after, test } from "node:test";
-import { parse } from "@babel/parser";
 import { importCycles, staticImportGraph, workspaceImportPath } from "./import-graph.ts";
 import { fontSizeViolations } from "./font-size.ts";
 import { cssMotionTokens, motionViolations } from "./motion.ts";
 import { routerLinkViolations, webTextViolations } from "./web-text.ts";
 import { ARTICLE_ID_PATTERN } from "@aihot/contracts/taxonomy";
 import { SITE } from "@aihot/site";
+import { SERVER_MODULES } from "@aihot/site/modules/server";
 import { closeDb, sql } from "@aihot/backend/db";
+import { QUEUE_OPTIONS } from "@aihot/backend/jobs/queue";
+import type { TableRetentionClass } from "@aihot/backend/modules";
 
 after(closeDb);
 
@@ -71,11 +87,46 @@ test("static imports and re-exports do not form initialization cycles", () => {
   assert.deepEqual(paths, [], `请把环中共享的规则放回业务所有者，移除反向依赖：\n${paths.join("\n")}`);
 });
 
-test("the web reaches the backend only over HTTP", () => {
+test("workspace package.json dependencies form a cycle-free DAG and contracts stays free of react-router", () => {
+  const pkgFiles = execFileSync("git", ["ls-files", "*package.json"], { cwd: ROOT, encoding: "utf8" }).trim().split("\n").filter(Boolean);
+  const graph = new Map<string, Set<string>>();
+  for (const file of pkgFiles) {
+    const pkg = JSON.parse(readFileSync(path.join(ROOT, file), "utf8")) as {
+      name?: string;
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+      peerDependencies?: Record<string, string>;
+      optionalDependencies?: Record<string, string>;
+    };
+    const deps = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies, ...pkg.optionalDependencies });
+    if (file === "packages/contracts/package.json") {
+      assert.equal(deps.includes("react-router"), false, "@aihot/contracts must stay framework-free without react-router");
+    }
+    if (pkg.name) graph.set(pkg.name, new Set(deps.filter((d) => d.startsWith("@aihot/"))));
+  }
+  const cycles = importCycles(graph).map((nodes) => nodes.join(" → "));
+  assert.deepEqual(cycles, [], `workspace package.json 存在循环依赖环：\n${cycles.join("\n")}`);
+});
+
+test("web routes stay isolated from backend internals and the in-process SSR bridge never reaches DB or paid providers", () => {
   const server = /^(?:packages\/backend\/|apps\/(?:api|worker)\/|modules\/[^/]+\/(?:backend\/|api\/|server(?:\.|$))|site\/modules\/server(?:\.|$))/;
-  const found = violations([...sources("apps/web"), ...moduleWeb()], (file, spec) =>
+  const webViolations = violations([...sources("apps/web/app"), ...moduleWeb()], (file, spec) =>
     spec === "postgres" || spec === "pg-boss" || server.test(workspaceImportPath(file, spec) ?? ""));
-  assert.deepEqual(found, [], "网页通过 HTTP 读取服务端数据；共享的类型和数据定义放在契约中");
+  assert.deepEqual(webViolations, [], "网页只能通过统一只读请求层获取数据，不得直接引入服务端实现或数据库；共享定义放在契约中");
+
+  const bridgeForbidden = /^(?:packages\/backend\/src\/(?:db\.ts|providers\/|admin\/|jobs\/|editorial\/|events\/|sources\/|notify\/)|apps\/worker\/|modules\/[^/]+\/(?:backend\/|api\/|server(?:\.|$)))/;
+  const bridgeViolations = violations(
+    sources("apps/api/src/http").filter(({ file }) => file === "apps/api/src/http/web.ts"),
+    (file, spec) => spec === "postgres" || spec === "pg-boss" || bridgeForbidden.test(workspaceImportPath(file, spec) ?? ""),
+  );
+  assert.deepEqual(bridgeViolations, [], "apps/api/src/http/web.ts 只负责进程内分发只读请求与渲染页面，不得直接引入数据库、写模块或付费 provider");
+});
+
+test("module server code and shared rules never depend on web implementations", () => {
+  const web = /^(?:apps\/web\/|modules\/[^/]+\/web(?:\.|\/|$)|site\/modules\/web(?:\.|$))/;
+  const found = violations(modules().filter(({ file }) => !web.test(file)), (file, spec) =>
+    web.test(workspaceImportPath(file, spec) ?? ""));
+  assert.deepEqual(found, [], "模块中的格式化和同步规则由前后端共用时，放入模块的 shared/，不要让后台反向依赖网页");
 });
 
 test("packages never import the apps, contracts stay pure, and nothing below the admin imports it", () => {
@@ -115,14 +166,14 @@ test("backend directories keep decoupled boundaries and shutdownSignal has one s
 
 // Public routes read through the public read faces; the rest are the reader's own writes (feedback) and
 // the image proxy. Admin and ingest routes may call any backend use case.
-const PRIVATE_ROUTES = new Set(["admin.ts", "admin-auth.ts", "ingest.ts"]);
+const PRIVATE_ROUTES = new Set(["admin-auth.ts", "ingest.ts"]);
+const publicRoutes = () => sources("apps/api/src/routes").filter(({ file }) => !PRIVATE_ROUTES.has(path.posix.basename(file)));
 const PUBLIC_READS = [
   /^publication\//, /^site\//, /^lib\//, /^config\.ts$/, /^operations\/feedback\.ts$/, /^media\//, /^jobs\/queue\.ts$/, /^modules\.ts$/,
 ];
 
 test("public routes read content only through the public read layer", () => {
-  const routes = sources("apps/api/src/routes").filter(({ file }) => !PRIVATE_ROUTES.has(path.posix.basename(file)));
-  const found = violations(routes, (file, spec) => {
+  const found = violations(publicRoutes(), (file, spec) => {
     const target = backendPath(file, spec);
     return target !== null && !PUBLIC_READS.some((allowed) => allowed.test(target));
   });
@@ -144,6 +195,7 @@ const OWNERS: Record<string, string> = {
   selectbench_runs: "admin/selectbench.ts", selectbench_results: "admin/selectbench.ts",
   audit_log: "audit.ts",
   feedback_submission_state: "operations/feedback.ts",
+  media_revocations: "media/revocations.ts", media_displays: "media/revocations.ts",
 };
 
 // Engine settings keys that belong to one owner; callers read and write them through that owner's functions.
@@ -165,6 +217,22 @@ test("the tables that carry a rule are written only by the code that owns it", (
     }
   }
   assert.deepEqual(found, []);
+});
+
+// media_displays (what public pages show) must follow every write of an article's media: a missed write lets a
+// withdrawal skip the new image, or another article's withdrawal revoke an image still shown.
+const MEDIA_WRITE = /\bUPDATE\s+articles\b[^`]*?\bSET\b[^`]*?\b(?:body_html|cover|media|x_post|x_article)\s*=|\b(?:INSERT\s+INTO|UPDATE)\s+translations\b[^`]*?\bbody_html\b/i;
+const MEDIA_RECORDED = /\b(?:refreshShownMedia|updatePresentation|reviseMaterial|publishArticleTx|publishArticle)\(/;
+const MEDIA_WRITES_SHOWING_NOTHING: Record<string, string> = {
+  "packages/backend/src/sources/x-renames.ts": "sets the post author's ID, never its media",
+};
+test("writes of an article's media re-record what its public pages show", () => {
+  const found: string[] = [];
+  for (const { file, text } of [...sources("packages/backend/src"), ...modules()]) {
+    const clean = stripComments(text);
+    if (MEDIA_WRITE.test(clean) && !MEDIA_RECORDED.test(clean) && !MEDIA_WRITES_SHOWING_NOTHING[file]) found.push(file);
+  }
+  assert.deepEqual(found, [], "call refreshShownMedia (publication/publish.ts) after writing an article's media");
 });
 
 test("encapsulated settings keys are queried only by their owners", () => {
@@ -223,9 +291,9 @@ test("WeChat post identity is decoded only by lib/url.ts", () => {
 const PRODUCTION = ["packages/backend/src", "packages/contracts/src", "apps/api/src", "apps/worker/src", "apps/web/app"];
 /** The site's modules (modules/<name>/), their tests and local tools left out. */
 const modules = (kind?: RegExp) => (existsSync(path.join(ROOT, "modules")) ? sources("modules", kind).filter(({ file }) => !/\/(tests|scripts)\//.test(file)) : []);
-/** The modules' pages: each one's web.tsx and web/ folder. */
-const moduleWeb = (kind?: RegExp) => modules(kind).filter(({ file }) => /^modules\/[^/]+\/web(?:\.|\/)/.test(file));
-const production = () => [...PRODUCTION.flatMap((dir) => sources(dir)), { file: "apps/web/server.ts", text: readFileSync(path.join(ROOT, "apps/web/server.ts"), "utf8") }, ...modules()];
+/** Module components and rules that also ship to browsers. */
+const moduleWeb = (kind?: RegExp) => modules(kind).filter(({ file }) => /^modules\/[^/]+\/(?:web(?:\.|\/)|shared\/)/.test(file));
+const production = () => [...PRODUCTION.flatMap((dir) => sources(dir)), ...modules()];
 const words = (text: string) => new Set(text.match(/[A-Za-z_][A-Za-z0-9_]*/g));
 
 test("article identifiers use the same format at every entry point", () => {
@@ -234,18 +302,225 @@ test("article identifiers use the same format at every entry point", () => {
   assert.deepEqual(copies.map(({ file }) => file), [], "请引用 @aihot/contracts/taxonomy 的 ARTICLE_ID_PATTERN 校验文章编号");
 });
 
+// Retention and storage classification for every engine table. Site modules declare their own tables on
+// `ServerModule.tables`, keeping the open-source export free of production-only module and table names.
+const ENGINE_TABLE_RETENTION: Readonly<Record<string, TableRetentionClass>> = {
+  // Pending blue/green removal (engine web admin login retired).
+  admin_sessions: "pending_removal",
+  admin_users: "pending_removal",
+  // Automatically pruned or payload-compacted by daily retention (operations/retention.ts) / refresh.
+  articles: "bounded",
+  deliveries: "bounded",
+  delivery_leases: "bounded",
+  embeddings: "bounded",
+  feedback_bans: "bounded",
+  feedback_submission_state: "bounded",
+  fetch_runs: "bounded",
+  grouping_decisions: "bounded",
+  hot_rankings: "bounded",
+  ingest_events: "bounded",
+  job_runs: "bounded",
+  media_revocations: "bounded",
+  receipts: "bounded",
+  story_heat_hourly: "bounded",
+  // Core business truth, configuration, ledgers, and 1-to-1 projections.
+  analyses: "core",
+  article_discoveries: "core",
+  article_revisions: "core",
+  audit_log: "core",
+  budgets: "core",
+  discovery_push_state: "core",
+  editorial_overrides: "core",
+  english_copy: "core",
+  fact_articles: "core",
+  facts: "core",
+  feedback: "core",
+  grouping_overrides: "core",
+  media_displays: "core",
+  notify_targets: "core",
+  pool_search: "core",
+  publications: "core",
+  quote_translations: "core",
+  receipt_attempts: "core",
+  report_revisions: "core",
+  reports: "core",
+  selectbench_results: "core",
+  selectbench_runs: "core",
+  selected_ledger: "core",
+  selected_state: "core",
+  service_prices: "core",
+  settings: "core",
+  sources: "core",
+  stories: "core",
+  story_aliases: "core",
+  story_digests: "core",
+  story_links: "core",
+  story_signals: "core",
+  translation_attempts: "core",
+  translations: "core",
+};
+
+const CORE_ENGINE_HTML_COLUMNS = new Set(["articles.body_html", "translations.body_html"]);
+
+function allDeclaredTableRetentions(): {
+  combined: Map<string, { kind: TableRetentionClass; owner: string }>;
+  overlaps: string[];
+} {
+  const combined = new Map<string, { kind: TableRetentionClass; owner: string }>();
+  const overlaps: string[] = [];
+  for (const [table, kind] of Object.entries(ENGINE_TABLE_RETENTION)) {
+    combined.set(table, { kind, owner: "engine" });
+  }
+  for (const mod of SERVER_MODULES) {
+    for (const [table, kind] of Object.entries(mod.tables ?? {})) {
+      const prev = combined.get(table);
+      if (prev) overlaps.push(`${table} declared by both ${prev.owner} and module:${mod.name}`);
+      else combined.set(table, { kind, owner: `module:${mod.name}` });
+    }
+  }
+  return { combined, overlaps };
+}
+
 test("every table and column is used by the code that reads and writes the database", async () => {
   const files = [...["packages/backend/src", "apps/api/src", "apps/worker/src"].flatMap((dir) => sources(dir)), ...modules()].map(({ text }) => words(text));
   const columns = await sql<{ table_name: string; column_name: string }[]>`
     SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name <> 'schema_migrations'`;
+  const { combined } = allDeclaredTableRetentions();
+  const pendingRemovalTables = new Set([...combined.entries()].filter(([, v]) => v.kind === "pending_removal").map(([t]) => t));
   const unused = new Set<string>();
   for (const { table_name: table, column_name: column } of columns) {
+    if (pendingRemovalTables.has(table)) continue;
     const users = files.filter((names) => names.has(table));
     if (users.length === 0) unused.add(`table ${table}`);
     // created_at is the row's own timestamp, kept on every table for operations (service_prices uses updated_at instead).
     else if (column !== "created_at" && !(table === "service_prices" && column === "updated_at") && !users.some((names) => names.has(column))) unused.add(`${table}.${column}`);
   }
   assert.deepEqual([...unused], [], "drop it with a migration in the same change");
+});
+
+test("every active table declares a valid retention class backed by real pruning or zero-write guarantees", async () => {
+  const { combined, overlaps } = allDeclaredTableRetentions();
+  assert.deepEqual(overlaps, [], "every PostgreSQL table must belong to either the engine or exactly one module");
+
+  const columns = await sql<{ table_name: string; column_name: string; data_type: string; column_default: string | null }[]>`
+    SELECT table_name, column_name, data_type, column_default
+    FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name <> 'schema_migrations'`;
+  const activeTables = new Set(columns.map((c) => c.table_name));
+
+  const undeclared = [...activeTables].filter((t) => !combined.has(t)).sort();
+  assert.deepEqual(
+    undeclared,
+    [],
+    "新表必须在 ENGINE_TABLE_RETENTION（引擎表）或对应模块的 ServerModule.tables 中声明留存分类（bounded / core / pending_removal）",
+  );
+
+  const stale = [...combined.keys()].filter((t) => !activeTables.has(t)).sort();
+  assert.deepEqual(stale, [], "已删除的表请同步从 ENGINE_TABLE_RETENTION 或 ServerModule.tables 移除");
+
+  const serverFiles = [...sources(BACKEND), ...sources("apps/api/src"), ...sources("apps/worker/src"), ...modules()];
+  const strippedServer = serverFiles.map(({ file, text }) => ({ file, clean: stripComments(text) }));
+
+  // Trace exact retention() AST call graphs (not whole-folder text scans) so ordinary business UPDATEs cannot masquerade as retention pruning.
+  const enginePruned = engineRetentionPrunedTables(ROOT);
+  const modulePrunedCache = new Map<string, Set<string>>();
+  const prunedForModule = (modName: string) => {
+    let set = modulePrunedCache.get(modName);
+    if (!set) {
+      set = moduleRetentionPrunedTables(ROOT, modName);
+      modulePrunedCache.set(modName, set);
+    }
+    return set;
+  };
+
+  const modByName = new Map(SERVER_MODULES.map((m) => [m.name, m]));
+  const retentionIssues: string[] = [];
+  for (const [table, { kind, owner }] of combined) {
+    if (kind === "core" && EPHEMERAL_TABLE_PATTERN.test(table)) {
+      retentionIssues.push(`${table} (${owner}): ephemeral/high-volume table name cannot be classified as unretained "core"; use local rolling files or classify "bounded" with daily retention`);
+    }
+    if (kind === "pending_removal") {
+      const insertRe = new RegExp(`\\bINSERT\\s+INTO\\s+(?:(?:"?public"?\\.)?"?${table}"?)\\b`, "i");
+      for (const { file, clean } of strippedServer) {
+        if (insertRe.test(clean)) {
+          retentionIssues.push(`${table} is pending_removal but ${file} still executes INSERT INTO ${table}`);
+        }
+      }
+    }
+    if (kind === "bounded") {
+      if (owner === "engine") {
+        if (!enginePruned.has(table)) {
+          retentionIssues.push(`engine table ${table} is declared "bounded" but is not pruned or payload-compacted in dailyRetention() call graph`);
+        }
+      } else {
+        const modName = owner.slice("module:".length);
+        const mod = modByName.get(modName);
+        if (typeof mod?.retention !== "function") {
+          retentionIssues.push(`module ${modName} declares bounded table ${table} but exposes no retention() hook on ServerModule`);
+        } else if (!prunedForModule(modName).has(table)) {
+          retentionIssues.push(`module table ${table} (${modName}) is declared "bounded" but is not pruned or payload-compacted in ${modName}'s retention() call graph`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(retentionIssues, [], retentionIssues.join("\n"));
+
+  // Guard against non-core web snapshots / raw HTML blobs creeping into PostgreSQL columns.
+  const activeColDefault = new Map(columns.map((c) => [`${c.table_name}.${c.column_name}`, c.column_default]));
+  const pendingRemovalCols = new Set<string>();
+  const colIssues: string[] = [];
+  for (const mod of SERVER_MODULES) {
+    for (const ref of mod.pendingRemovalColumns ?? []) {
+      const [table, column] = ref.split(".");
+      if (!table || !column || ref.split(".").length !== 2) {
+        colIssues.push(`module ${mod.name} pendingRemovalColumns entry "${ref}" must use "table.column"`);
+        continue;
+      }
+      if (!mod.tables || !(table in mod.tables)) {
+        colIssues.push(`module ${mod.name} pendingRemovalColumns entry "${ref}" references table not owned by ${mod.name}`);
+        continue;
+      }
+      if (!activeColDefault.has(ref)) {
+        colIssues.push(`module ${mod.name} pendingRemovalColumns entry "${ref}" no longer exists in DB; remove the stale declaration`);
+        continue;
+      }
+      const def = activeColDefault.get(ref);
+      if (def !== undefined && def !== null && !/^NULL(?:::\S+)?$/i.test(def.trim())) {
+        colIssues.push(`module ${mod.name} pendingRemovalColumns entry "${ref}" must have no non-NULL database DEFAULT (got ${def})`);
+      }
+      pendingRemovalCols.add(ref);
+      for (const { file, clean } of strippedServer) {
+        for (const hit of pendingRemovalColumnWriteViolations(clean, table, column)) {
+          colIssues.push(`${file}: ${hit}`);
+        }
+      }
+    }
+  }
+  const BLOB_PG_TYPES = new Set(["text", "bytea", "json", "jsonb", "character varying"]);
+  for (const { table_name: table, column_name: column, data_type: dataType } of columns) {
+    if (!BLOB_PG_TYPES.has(dataType)) continue;
+    if (!LARGE_BLOB_COLUMN_PATTERN.test(column)) continue;
+    const ref = `${table}.${column}`;
+    if (CORE_ENGINE_HTML_COLUMNS.has(ref) || pendingRemovalCols.has(ref)) continue;
+    colIssues.push(`${ref} (${dataType}): store web page snapshots and raw HTML on local compressed disk (content/web-page.ts writePageSnapshot), not in PostgreSQL`);
+  }
+  assert.deepEqual(colIssues, [], colIssues.join("\n"));
+});
+
+test("scheduled tasks use jobs/scheduler.ts and never recreate pg-boss cron polling queues", () => {
+  const byFile = new Map<string, Violation[]>();
+  const files = [...sources(BACKEND), ...sources("apps"), ...modules(), ...sources("scripts")];
+  for (const { file, text } of files) {
+    const hits = pgBossScheduleViolations(file, text);
+    if (hits.length) byFile.set(file, hits);
+  }
+  assertNoViolations(byFile);
+
+  const cronQueues = [
+    ...Object.keys(QUEUE_OPTIONS).filter((name) => name.startsWith("cron.")),
+    ...SERVER_MODULES.flatMap((m) => (m.queues ?? []).map((q) => q.name)).filter((name) => name.startsWith("cron.")),
+  ];
+  assert.deepEqual(cronQueues, [], "cron.* queues are permanently retired; register recurring work via ServerModule.schedules / ENGINE_SCHEDULES");
 });
 
 // import.meta.env.DEV and the like are the web build's own flags, not environment variables.
@@ -304,7 +579,7 @@ test("single-source server primitives are not duplicated across backend and API"
 
   const jinaUrl = serverCode.filter(({ file, text }) =>
     file !== `${BACKEND}/providers/jina.ts` && /r\.jina\.ai/i.test(stripComments(text))).map(({ file }) => file);
-  assert.deepEqual(jinaUrl, [], "reference Jina Reader through providers/jina.ts (JINA_PREFIX / fetchViaJina)");
+  assert.deepEqual(jinaUrl, [], "reference Jina Reader through providers/jina.ts (JINA_PREFIX / jinaRead)");
 
   const screenshotDir = serverCode.filter(({ file, text }) =>
     file !== `${BACKEND}/operations/feedback.ts` && /["'`]feedback-screenshots["'`]/.test(stripComments(text))).map(({ file }) => file);
@@ -356,16 +631,75 @@ test("Beijing time is converted only in contracts/time.ts", () => {
 test("modules do not import other modules", () => {
   const installed = existsSync(path.join(ROOT, "modules")) ? readdirSync(path.join(ROOT, "modules"), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name) : [];
   const implementations = sources("modules", /\.(?:tsx?|m?js)$/).filter(({ file }) => !/\/tests?\/|\.test\./.test(file));
-  const found = violations(implementations, (file, spec) => {
+  const moduleSpecs = (text: string) => [
+    ...specifiers(text),
+    ...[...text.matchAll(/\brequire\s*\(\s*["']([^"']+)["']\s*\)/g)].map((m) => m[1]!),
+  ];
+  const found: string[] = [];
+  for (const { file, text } of implementations) {
     const owner = file.split("/")[1];
-    if (spec.startsWith(".")) {
-      const target = path.posix.join(path.posix.dirname(file), spec).split("/");
-      return target[0] === "modules" && target[1] !== owner;
+    const isScript = /^modules\/[^/]+\/scripts\//.test(file);
+    for (const spec of moduleSpecs(stripComments(text))) {
+      if (spec.startsWith(".")) {
+        const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(file), spec));
+        const target = resolved.split("/");
+        if (target[0] === "modules" && target[1] !== owner) found.push(`${file} → ${spec}`);
+        else if (!isScript && /^site\/modules\/server(?:\.|$)/.test(resolved)) {
+          found.push(`${file} → ${spec} (only CLI scripts may import site/modules/server)`);
+        }
+        continue;
+      }
+      const target = /^@aihot\/([^/]+)/.exec(spec)?.[1];
+      if (target && installed.includes(target) && target !== owner) {
+        found.push(`${file} → ${spec}`);
+      } else if (!isScript && /^@aihot\/site\/modules\/server(?:\.|$)/.test(spec)) {
+        found.push(`${file} → ${spec} (only CLI scripts may import site/modules/server)`);
+      }
     }
-    const target = /^@aihot\/([^/]+)/.exec(spec)?.[1];
-    return !!target && installed.includes(target) && target !== owner;
-  });
+  }
+  for (const pkgFile of tracked("modules/*/package.json")) {
+    const owner = pkgFile.split("/")[1];
+    const pkg = JSON.parse(readFileSync(path.join(ROOT, pkgFile), "utf8")) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+      peerDependencies?: Record<string, string>;
+      optionalDependencies?: Record<string, string>;
+    };
+    const deps = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies, ...pkg.optionalDependencies });
+    for (const dep of deps) {
+      const target = /^@aihot\/([^/]+)/.exec(dep)?.[1];
+      if (target && installed.includes(target) && target !== owner) {
+        found.push(`${pkgFile} → ${dep}`);
+      }
+    }
+  }
   assert.deepEqual(found, [], "compose modules in site/modules instead of importing their implementation");
+});
+
+test("public cache invalidation uses notifyPublicCache() scopes and restricts whole-site wipes", () => {
+  const byFile = new Map<string, Violation[]>();
+  const files = [...sources(BACKEND), ...sources("apps/api/src"), ...sources("apps/worker/src"), ...modules(), ...sources("site", /\.ts$/)];
+  for (const { file, text } of files) {
+    const hits = publicCacheViolations(file, text);
+    if (hits.length) byFile.set(file, hits);
+  }
+  assertNoViolations(byFile);
+});
+
+test("web page monitoring and circuit breakers reuse content/web-page.ts and lib/circuit.ts", () => {
+  const byFile = new Map<string, Violation[]>();
+  const serverFiles = [
+    ...sources(BACKEND),
+    ...sources("apps/api/src"),
+    ...sources("apps/worker/src"),
+    ...modules().filter(({ file }) => !/^modules\/[^/]+\/web(?:\.|\/)/.test(file)),
+  ];
+  for (const { file, text } of serverFiles) {
+    // Module-level Flight JSON allowlist lives in production-only tests/runbook.standalone.test.ts; engine files have zero exceptions.
+    const hits = sharedFetchAndCircuitViolations(file, text, { skipFlightCheck: file.startsWith("modules/") });
+    if (hits.length) byFile.set(file, hits);
+  }
+  assertNoViolations(byFile);
 });
 
 // The web's own code: the app, the modules' pages, and the site's pages and drawings, stylesheets included.
@@ -516,7 +850,6 @@ test("public web loaders use loadOr404, meta titles use titled/pageMeta, and tou
     "apps/web/app/lib/api.server.ts", // definition itself
     "apps/web/app/features/item/page.server.ts", // optional followups probe (.catch(() => null))
     "apps/web/app/routes/about.tsx", // optional contact/stats probes
-    "apps/web/app/routes/admin-login.tsx", // login options probe
     "apps/web/app/routes/agent.tsx", // optional health badge probe
   ]);
   const bareApiGet = [...sources("apps/web/app", /\.tsx?$/), ...moduleWeb(/\.tsx?$/)]
@@ -549,7 +882,7 @@ test("public web loaders use loadOr404, meta titles use titled/pageMeta, and tou
     MODULES.flatMap((m) => (m.pages ?? []).flatMap((p) => ("layout" in p ? p.pages : [p])).filter((p) => p.admin).map((p) => `modules/${m.name}/${p.file}`)),
   );
   const nonAdminRoutes = [...sources("apps/web/app/routes", /\.tsx$/), ...moduleWeb(/\.tsx$/)]
-    .filter(({ file }) => !file.startsWith("apps/web/app/routes/admin/") && file !== "apps/web/app/routes/admin-login.tsx" && !adminModuleFiles.has(file));
+    .filter(({ file }) => file !== "apps/web/app/routes/admin/module-layout.tsx" && !adminModuleFiles.has(file));
   const manualMeta = nonAdminRoutes
     .filter(({ text }) => {
       const clean = stripComments(text);
@@ -562,15 +895,12 @@ test("public web loaders use loadOr404, meta titles use titled/pageMeta, and tou
   assert.deepEqual(manualMeta, [], "public and gray route meta() exports must build metadata through pageMeta() from lib/seo.ts");
 });
 
+const providerFiles = () => sources(`${BACKEND}/providers`).filter(({ file }) =>
+  !file.endsWith("/receipts.ts") && !file.endsWith("/circuit.ts") && !file.endsWith("/prices.ts"));
+
 test("public read code never transitively imports paid providers", () => {
   const graph = staticImportGraph();
-  const paidProviders = new Set([
-    `${BACKEND}/providers/llm.ts`,
-    `${BACKEND}/providers/embeddings.ts`,
-    `${BACKEND}/providers/jina.ts`,
-    `${BACKEND}/providers/socialdata.ts`,
-    `${BACKEND}/providers/dajiala.ts`,
-  ]);
+  const paidProviders = providerFiles().map(({ file }) => file);
   const reachable = (start: string): Set<string> => {
     const seen = new Set<string>([start]);
     const stack = [start];
@@ -582,11 +912,18 @@ test("public read code never transitively imports paid providers", () => {
     }
     return seen;
   };
+  const publication = [...graph.keys()].filter(file => file.startsWith(`${BACKEND}/publication/`));
+  const web = webFiles();
+  assert.ok(publication.length && web.length, "未找到出版或网页源码");
   const publicEntries = [
-    ...sourceFiles(`${BACKEND}/publication/**/*.ts`),
-    ...["v1.ts", "agent.ts", "feeds.ts", "mcp.ts", "static.ts", "media.ts"].map((f) => `apps/api/src/routes/${f}`),
-    ...sourceFiles("apps/web/app/**/*.{ts,tsx}"),
-  ].filter((f) => graph.has(f));
+    ...publication,
+    ...web,
+    ...[...graph.keys()].filter(file => /^modules\/[^/]+\/backend\/(?:read|site)\.ts$/.test(file)),
+    // Feedback is a write that starts moderation after commit.
+    ...publicRoutes().map(({ file }) => file).filter(file => !file.endsWith("/feedback.ts")),
+    "apps/api/src/http/web.ts",
+  ];
+  for (const file of [...publicEntries, ...paidProviders]) assert.ok(graph.has(file), `依赖检查漏掉了 ${file}`);
   const found: string[] = [];
   for (const entry of publicEntries) {
     const reach = reachable(entry);
@@ -598,47 +935,7 @@ test("public read code never transitively imports paid providers", () => {
 });
 
 test("paid providers route through receipts and restrict unknown-outcome re-billing to recover.ts and llm.ts", () => {
-  const providerFiles = sources(`${BACKEND}/providers`).filter(({ file }) =>
-    !file.endsWith("/receipts.ts") && !file.endsWith("/circuit.ts") && !file.endsWith("/prices.ts"));
-  const fetchCallNames = new Set(["fetch", "httpFetch", "guardedFetch"]);
-  const bypassing: string[] = [];
-  for (const { file, text } of providerFiles) {
-    const ast = parse(text, { sourceType: "module", plugins: ["typescript"] });
-    type AstNode = { type: string; loc?: { start: { line: number } }; [key: string]: unknown };
-    const passedToPaid = new Set<string>();
-    const collectPassed = (node: AstNode) => {
-      if (node.type === "CallExpression" && (node.callee as AstNode).type === "Identifier" && (node.callee as AstNode).name === "paidRequest") {
-        const arg = (node.arguments as AstNode[])[1];
-        if (arg?.type === "Identifier") passedToPaid.add(String(arg.name));
-      }
-      for (const key of Object.keys(node)) {
-        if (key === "loc" || key === "start" || key === "end" || key === "extra" || key.endsWith("Comments")) continue;
-        const v = node[key];
-        if (Array.isArray(v)) { for (const x of v) if (x && typeof x === "object" && typeof (x as AstNode).type === "string") collectPassed(x as AstNode); }
-        else if (v && typeof v === "object" && typeof (v as AstNode).type === "string") collectPassed(v as AstNode);
-      }
-    };
-    collectPassed(ast.program as unknown as AstNode);
-
-    const checkCalls = (node: AstNode, insidePaid: boolean) => {
-      let nextPaid = insidePaid;
-      if (node.type === "CallExpression" && (node.callee as AstNode).type === "Identifier") {
-        const name = String((node.callee as AstNode).name);
-        if (name === "paidRequest") nextPaid = true;
-        else if (fetchCallNames.has(name) && !insidePaid) bypassing.push(`${file}:${node.loc?.start.line ?? 0} calls ${name}() outside paidRequest()`);
-      }
-      if (node.type === "VariableDeclarator" && (node.id as AstNode).type === "Identifier" && passedToPaid.has(String((node.id as AstNode).name))) nextPaid = true;
-      if (node.type === "FunctionDeclaration" && (node.id as AstNode | null)?.type === "Identifier" && passedToPaid.has(String((node.id as AstNode).name))) nextPaid = true;
-      for (const key of Object.keys(node)) {
-        if (key === "loc" || key === "start" || key === "end" || key === "extra" || key.endsWith("Comments")) continue;
-        const v = node[key];
-        if (Array.isArray(v)) { for (const x of v) if (x && typeof x === "object" && typeof (x as AstNode).type === "string") checkCalls(x as AstNode, nextPaid); }
-        else if (v && typeof v === "object" && typeof (v as AstNode).type === "string") checkCalls(v as AstNode, nextPaid);
-      }
-    };
-    checkCalls(ast.program as unknown as AstNode, false);
-  }
-  assert.deepEqual(bypassing, [], "every paid external provider fetch must execute inside paidRequest() in providers/receipts.ts");
+  assertNoViolations(new Map(providerFiles().map(({ file, text }) => [file, unreceiptedFetchViolations(file, text)])));
 
   const serverFiles = [...sources(BACKEND), ...sources("apps/api/src"), ...sources("apps/worker/src"), ...modules()];
   const illegalRelease = serverFiles.filter(({ file, text }) =>
@@ -656,49 +953,11 @@ test("paid providers route through receipts and restrict unknown-outcome re-bill
 });
 
 test("paid provider calls never run inside sql.begin transactions", () => {
-  const paidCallNames = new Set([
-    "chatJson", "chatText", "embed", "embedTexts", "embedBatch",
-    "fetchViaJina", "paidRequest", "fetchXPosts", "fetchXUser", "fetchXThread", "socialDataRequest",
-  ]);
-  const found: string[] = [];
-  for (const { file, text } of [...sources(BACKEND), ...modules()]) {
-    if (file.endsWith("providers/receipts.ts") || !text.includes("sql.begin")) continue;
-    const ast = parse(text, { sourceType: "module", plugins: ["typescript", ...(file.endsWith(".tsx") ? ["jsx" as const] : [])] });
-    const importedPaid = new Set<string>();
-    for (const node of ast.program.body) {
-      if (node.type === "ImportDeclaration" && /providers\/(?:llm|embeddings|jina|socialdata|dajiala|receipts)(?:\.ts)?$/.test(node.source.value)) {
-        for (const spec of node.specifiers) {
-          if (spec.type === "ImportSpecifier" && spec.imported.type === "Identifier" && paidCallNames.has(spec.imported.name)) {
-            importedPaid.add(spec.local.name);
-          }
-        }
-      }
-    }
-    if (!importedPaid.size) continue;
-    type AstNode = { type: string; loc?: { start: { line: number } }; [key: string]: unknown };
-    const walk = (node: AstNode, inTx: boolean) => {
-      if (node.type === "CallExpression") {
-        const callee = node.callee as AstNode;
-        if (callee.type === "MemberExpression"
-          && (callee.object as AstNode).type === "Identifier" && (callee.object as AstNode).name === "sql"
-          && (callee.property as AstNode).type === "Identifier" && (callee.property as AstNode).name === "begin") {
-          for (const arg of (node.arguments as AstNode[])) walk(arg, true);
-          return;
-        }
-        if (inTx && callee.type === "Identifier" && importedPaid.has(callee.name as string)) {
-          found.push(`${file}:${node.loc?.start.line ?? 0} calls ${String(callee.name)}() inside sql.begin`);
-        }
-      }
-      for (const key of Object.keys(node)) {
-        if (key === "loc" || key === "start" || key === "end" || key === "extra" || key.endsWith("Comments")) continue;
-        const value = node[key];
-        if (Array.isArray(value)) { for (const item of value) if (item && typeof item === "object" && typeof (item as AstNode).type === "string") walk(item as AstNode, inTx); }
-        else if (value && typeof value === "object" && typeof (value as AstNode).type === "string") walk(value as AstNode, inTx);
-      }
-    };
-    walk(ast.program as unknown as AstNode, false);
-  }
-  assert.deepEqual(found, [], "do not hold a database transaction open across paid network calls");
+  const exports = providerFiles().flatMap(({ file, text }) => asyncProviderExports(file, text));
+  const billable = exports.filter(name => name !== "pruneExpiredEmbeddings");
+  assert.deepEqual(PAID_CALLS, new Set([...billable, "paidRequest"]), "classify new async provider functions in PAID_CALLS");
+  const callers = [...sources(BACKEND), ...sources("apps/api/src"), ...sources("apps/worker/src"), ...modules()].filter(({ file }) => !file.endsWith("providers/receipts.ts"));
+  assertNoViolations(new Map(callers.map(({ file, text }) => [file, paidTransactionViolations(file, text)])));
 });
 
 test("only the worker enables pg-boss supervision", () => {
@@ -748,4 +1007,12 @@ test("shared UI primitives in components/ui do not depend on features, routes, o
     return !!target && (target.startsWith("apps/web/app/features/") || target.startsWith("apps/web/app/routes/") || target.startsWith("modules/"));
   });
   assert.deepEqual(found, [], "keep components/ui pure; move feature-specific views to features/ or the owning module's web/ folder");
+});
+
+test("shared clustering engine under events/ stays industry-agnostic without hardcoded AI brand regexes", () => {
+  const brandLiteral = /\b(?:openai|anthropic|deepseek|gemini|claude|qwen|minimax|zhipu|bytedance|longcat|mimo)\b/i;
+  const hardcoded = sources(`${BACKEND}/events`)
+    .filter(({ text }) => brandLiteral.test(stripComments(text)))
+    .map(({ file }) => file);
+  assert.deepEqual(hardcoded, [], "packages/backend/src/events/ must receive industry vocabularies via @aihot/industry/taxonomy GROUPING_PACK, never hardcode AI brand patterns");
 });

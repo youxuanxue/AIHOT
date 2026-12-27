@@ -4,6 +4,7 @@ import { after, test } from "node:test";
 import { createServer } from "node:http";
 import { mkdtemp, rm, mkdir, writeFile, readFile } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
+import { crc32 } from "node:zlib";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import sharp from "sharp";
@@ -24,6 +25,7 @@ let imageHits = 0;
 let failureHits = 0;
 let refusalHits = 0;
 let animationHits = 0;
+let goneGifReads = 0;
 const png = await sharp({ create: { width: 800, height: 400, channels: 3, background: "#176b75" } }).png().toBuffer();
 const separator = await sharp({ create: { width: 2920, height: 10, channels: 3, background: "#176b75" } }).png().toBuffer();
 // A photo-like JPEG (gradients and soft shapes) that AVIF encodes in far fewer bytes at the same sharpness.
@@ -47,9 +49,31 @@ const server = createServer(async (req, res) => {
     res.write(animatedGif);
     return res.end(Buffer.alloc(16 * 1024 * 1024));
   }
-  if (req.url === "/anim.gif") { animationHits++; res.writeHead(200, { "content-type": "image/gif" }); return res.end(animatedGif); }
+  if (req.url === "/oversized-source.gif" || req.url === "/oversized-error.gif") {
+    res.writeHead(req.url === "/oversized-source.gif" ? 200 : 503, { "content-type": "image/gif" });
+    return res.end(Buffer.alloc(33 * 1024 * 1024));
+  }
+  if (req.url === "/gone-after-reading.gif") {
+    if (goneGifReads++ === 0) { res.writeHead(200, { "content-type": "image/gif" }); return res.end(animatedGif); }
+    res.writeHead(404);
+    return res.end();
+  }
+  if (req.url === "/negotiated.gif") {
+    const accept = String(req.headers.accept ?? "");
+    if (accept.includes("image/webp") || accept.includes("image/avif")) {
+      res.writeHead(200, { "content-type": "image/webp" });
+      return res.end(await sharp(png).webp().toBuffer());
+    }
+    res.writeHead(200, { "content-type": "image/gif" });
+    return res.end(animatedGif);
+  }
+  if (req.url === "/actually-png.gif") {
+    res.writeHead(200, { "content-type": "image/png" });
+    return res.end(png);
+  }
+  if (req.url?.startsWith("/anim.gif")) { animationHits++; res.writeHead(200, { "content-type": "image/gif" }); return res.end(animatedGif); }
   if (req.url === "/tiny.gif") { res.writeHead(200, { "content-type": "image/gif" }); return res.end(tinyGif); }
-  if (req.url === "/photo.jpg") { res.writeHead(200, { "content-type": "image/jpeg" }); return res.end(photo); }
+  if (req.url?.startsWith("/photo.jpg")) { res.writeHead(200, { "content-type": "image/jpeg" }); return res.end(photo); }
   if (req.url === "/over-budget.gif") { res.writeHead(200, { "content-type": "image/gif" }); return res.end(overBudgetGif); }
   if (req.url === "/binary-image") { res.writeHead(200, { "content-type": "application/octet-stream" }); return res.end(png); }
   if (req.url === "/binary-alias") { res.writeHead(200, { "content-type": "binary/octet-stream" }); return res.end(png); }
@@ -178,6 +202,24 @@ test("model inputs retain thin images within the provider's minimum dimensions",
     assert.ok(meta.width! > 10 && meta.height! > 10, "the provider rejects either dimension at 10 or below");
   }
   assert.deepEqual(bodies[2], (await produceImage(`${base}/image`, "thumb")).body, "ordinary images retain their bytes");
+
+  // Reusing a preloaded first image skips produceImage/sharp, and knownHashes resolves cached entries before sharp decode.
+  const preloadedUrl = `${base}/never-fetched-because-preloaded.png`;
+  const preloadedPart = { type: "image_url" as const, image_url: { url: "data:image/webp;base64,PRELOADED" } };
+  const hitsBeforePreload = imageHits;
+  const knownSeen: string[] = [];
+  const reused = await loadArticleImageParts([preloadedUrl, `data:image/png;base64,${narrow.toString("base64")}`, `${base}/image`], {
+    preloaded: new Map([[preloadedUrl, preloadedPart]]),
+    knownHashes: async (hashes) => {
+      knownSeen.push(...hashes);
+      return new Set(hashes);
+    },
+  });
+  assert.equal(imageHits, hitsBeforePreload, "preloaded and disk-cached images trigger no new upstream fetches");
+  assert.deepEqual(reused.parts, [preloadedPart], "cached non-preloaded images skip sharp decode and stay out of parts");
+  assert.equal(reused.cachedHashes?.length, 2, "both cached images report their matched cache hashes");
+  assert.ok(knownSeen.some((h) => h.startsWith("raw:")), "raw input hashes are checked before rasterizing data URIs");
+  assert.equal(reused.unverifiedCount, 0);
 });
 
 test("site media exposes responsive previews and full lightboxes while RSS retains thumb images", () => {
@@ -285,20 +327,31 @@ test("successive responsive candidates reuse the completed original download", a
 });
 
 test("responsive URLs and web body candidates retain exact signatures and stable expiry", async () => {
-  const { proxiedImageSet, proxyBodyImages, verifyProxyRequest } = await import("@aihot/backend/media/imgproxy");
+  const { proxiedImage, proxiedImageSet, proxyBodyImages, purgeableMediaUrls, verifyProxyRequest } = await import("@aihot/backend/media/imgproxy");
+  const { load } = await import("cheerio");
   const now = Date.parse("2026-09-28T08:00:00Z");
   const candidates = proxiedImageSet("https://example.org/image.png", "card", false, now)!;
   assert.equal(candidates, proxiedImageSet("https://example.org/image.png", "card", false, now + 1000));
+  // 30-day window stays stable across consecutive days in the same window and lasts >= 30 days.
+  assert.equal(proxiedImage("https://example.org/image.png", "reading", false, now), proxiedImage("https://example.org/image.png", "reading", false, now + 2 * 86_400_000));
   for (const candidate of candidates.split(", ")) {
     const [value, width] = candidate.split(" ");
     const u = new URL(value!, "http://localhost");
     assert.deepEqual([...u.searchParams.keys()].sort(), ["exp", "mode", "sig", "u"]);
     const query = Object.fromEntries(u.searchParams);
     assert.equal(verifyProxyRequest(query, now).ok, true);
+    assert.ok(Number(query.exp) - Math.floor(now / 1000) >= 30 * 86_400, "non-avatar signature lasts at least 30 days");
     assert.equal(width, query.mode === "card" ? "336w" : "720w");
     assert.equal(verifyProxyRequest({ ...query, mode: "full" }, now).ok, false);
   }
-  const html = '<p><img src="https://example.org/image.png?a=1&amp;b=2" width="800" height="400"></p>';
+  const purgeUrls = purgeableMediaUrls("https://example.org/image.png", now);
+  const liveReading = proxiedImage("https://example.org/image.png", "reading", true, now)!;
+  const prevWindowReading = proxiedImage("https://example.org/image.png", "reading", true, now - 30 * 86_400_000)!;
+  assert.ok(purgeUrls.includes(liveReading), "purge set covers active 30-day window");
+  assert.ok(purgeUrls.includes(prevWindowReading), "purge set covers previous still-valid 30-day window");
+  assert.ok(purgeUrls.some((u) => u.includes("mode=card-avif")), "purge set covers AVIF variants");
+
+  const html = '<p><img src="https://example.org/image.png?a=1&amp;b=2" width="800" height="400"><img src="https://example.org/second.png" width="800" height="400"></p>';
   assert.ok(!proxyBodyImages('<img src="https://example.org/small.png" width="160" height="80">').includes('srcset='));
   assert.ok(!proxyBodyImages('<img src="https://example.org/unknown.png">').includes('srcset='));
   const web = proxyBodyImages(html);
@@ -306,7 +359,13 @@ test("responsive URLs and web body candidates retain exact signatures and stable
   assert.match(web, / src="[^"]+mode=reading/);
   assert.match(web, / data-full-sig="[0-9a-f]{16}"/);
   assert.doesNotMatch(web, /mode=full/);
-  assert.match(web, /loading="lazy"/);
+  const $ = load(web);
+  const imgs = $("img");
+  assert.equal(imgs.length, 2);
+  assert.equal(imgs.eq(0).attr("loading"), "eager", "1st body image loads eagerly for LCP");
+  assert.equal(imgs.eq(0).attr("fetchpriority"), "high", "1st body image sets fetchpriority=high");
+  assert.equal(imgs.eq(1).attr("loading"), "lazy", "subsequent body images remain lazy");
+  assert.equal(imgs.eq(1).attr("fetchpriority"), undefined, "subsequent body images omit fetchpriority");
   assert.match(web, /width="800" height="400"/);
   assert.doesNotMatch(web, /sizes="auto\b/, "body images must use their loaded ratio even if publisher dimensions are wrong");
   assert.doesNotMatch(proxyBodyImages(html, true), /srcset=/);
@@ -380,7 +439,7 @@ test("image validators save unchanged bytes only after signature verification", 
     for (const query of [bad, expired]) {
       const denied = await app.inject({ url: `/api/img-proxy?${query}`, headers: { "if-none-match": etag } });
       assert.equal(denied.statusCode, 403);
-      assert.equal(denied.headers["cache-control"], query === expired ? "public, max-age=86400" : "no-store");
+      assert.equal(denied.headers["cache-control"], query === expired ? "public, max-age=86400, s-maxage=86400" : "public, max-age=300, s-maxage=300");
       assert.equal(denied.headers.etag, undefined);
       assert.equal(denied.headers["x-img-proxy-sig"], query === expired ? "expired" : "invalid");
     }
@@ -391,6 +450,7 @@ test("image validators save unchanged bytes only after signature verification", 
     const missing = await app.inject({ url: "/api/img-proxy", headers: { "if-none-match": "*" } });
     assert.equal(missing.statusCode, 400, "a malformed query is the client's error");
     assert.equal(missing.headers["x-img-proxy-sig"], "invalid");
+    assert.equal(missing.headers["cache-control"], "public, max-age=300, s-maxage=300");
   } finally {
     await app.close();
   }
@@ -581,62 +641,172 @@ test("video pages mislabeled as images are excluded across ingestion and public 
   assert.doesNotMatch(proxyBodyImages(`<video src="https://example.org/video.mp4" poster="${pages[1]}"></video>`), /poster=/);
 });
 
-// Failure modes of the AVIF variant: a browser that picked the AVIF source getting a broken image (a
-// <picture> does not fall back to the img when its source fails), an AVIF less sharp than the image it
-// replaces or not worth the switch, a variant usable without its rendition's signature, animations
-// losing their own preparation, and AVIF reaching RSS readers or images without a responsive set.
-test("an AVIF variant is signed as its rendition and serves that rendition until a sharper-or-equal, smaller AVIF is prepared", async () => {
+// Legacy -avif URLs remain valid without 404/403, silently serving the base rendition at full TTL
+// with no background AVIF queue, while legacy image-1200 shares the 1200px reading disk file.
+test("legacy -avif URLs silently fall back to their base rendition at full TTL and image-1200 shares reading", async () => {
   const { default: Fastify } = await import("fastify");
   const { registerMedia } = await import("../apps/api/src/routes/media.ts");
-  const { signature } = await import("@aihot/backend/media/imgproxy");
-  const { convertAvif } = await import("@aihot/backend/media/images");
+  const { signature, proxiedImageSet } = await import("@aihot/backend/media/imgproxy");
   const { QUEUES } = await import("@aihot/backend/jobs/queue");
   const { sql } = await import("@aihot/backend/db");
   const app = Fastify();
   registerMedia(app);
-  const url = `${base}/photo.jpg`;
-  const exp = String(Math.ceil(Date.now() / 1000) + 3600);
-  const sig = signature(url, "thumb", exp);
-  const variant = `/api/img-proxy?${new URLSearchParams({ u: url, mode: "thumb-avif", exp, sig })}`;
-  assert.equal((await app.inject({ url: `/api/img-proxy?${new URLSearchParams({ u: url, mode: "card-avif", exp, sig })}` })).statusCode, 403);
-  assert.equal((await app.inject({ url: `/api/img-proxy?${new URLSearchParams({ u: url, mode: "avatar-avif", exp, sig: signature(url, "avatar", exp) })}` })).statusCode, 403,
-    "only the renditions the pages offer as AVIF have a variant");
-  const rendition = await app.inject({ url: `/api/img-proxy?${new URLSearchParams({ u: url, mode: "thumb", exp, sig })}` });
-  assert.equal(rendition.headers["content-type"], "image/jpeg");
-  const waiting = await app.inject({ url: variant });
-  assert.equal(waiting.statusCode, 200);
-  assert.equal(waiting.headers["content-type"], "image/jpeg");
-  assert.deepEqual(waiting.rawPayload, rendition.rawPayload);
-  assert.match(String(waiting.headers["cache-control"]), /max-age=60, s-maxage=60/);
-  const queued = await sql<{ data: Record<string, string> }[]>`SELECT data FROM pgboss.job WHERE name = ${QUEUES.prepareMedia} AND state = 'created'`;
-  assert.deepEqual(queued.map((j) => j.data).filter((d) => d.url === url), [{ url, mode: "thumb", format: "avif" }]);
+  try {
+    const url = `${base}/photo.jpg`;
+    const exp = String(Math.ceil(Date.now() / 1000) + 3600);
+    const sig = signature(url, "thumb", exp);
+    const variant = `/api/img-proxy?${new URLSearchParams({ u: url, mode: "thumb-avif", exp, sig })}`;
+    assert.equal((await app.inject({ url: `/api/img-proxy?${new URLSearchParams({ u: url, mode: "card-avif", exp, sig })}` })).statusCode, 403);
+    assert.equal((await app.inject({ url: `/api/img-proxy?${new URLSearchParams({ u: url, mode: "avatar-avif", exp, sig: signature(url, "avatar", exp) })}` })).statusCode, 403,
+      "only legacy AVIF-eligible renditions accept -avif");
+    const rendition = await app.inject({ url: `/api/img-proxy?${new URLSearchParams({ u: url, mode: "thumb", exp, sig })}` });
+    assert.equal(rendition.headers["content-type"], "image/jpeg");
+    const fallback = await app.inject({ url: variant });
+    assert.equal(fallback.statusCode, 200);
+    assert.equal(fallback.headers["content-type"], "image/jpeg");
+    assert.deepEqual(fallback.rawPayload, rendition.rawPayload);
+    assert.doesNotMatch(String(fallback.headers["cache-control"]), /max-age=60,/);
+    const queued = await sql<{ data: Record<string, string> }[]>`SELECT data FROM pgboss.job WHERE name = ${QUEUES.prepareMedia} AND state = 'created' AND data->>'format' = 'avif'`;
+    assert.equal(queued.length, 0, "no AVIF transcode jobs are queued");
 
-  assert.ok(await convertAvif(url, "thumb") > 0);
-  const prepared = await app.inject({ url: variant });
-  assert.equal(prepared.headers["content-type"], "image/avif");
-  assert.ok(prepared.rawPayload.length < rendition.rawPayload.length * 0.9);
-  assert.doesNotMatch(String(prepared.headers["cache-control"]), /max-age=60,/);
-  assert.notEqual(prepared.headers.etag, waiting.headers.etag);
-  const [avif, jpeg] = await Promise.all([sharp(prepared.rawPayload).metadata(), sharp(rendition.rawPayload).metadata()]);
-  assert.deepEqual([avif.width, avif.height], [jpeg.width, jpeg.height]);
-  assert.equal(await convertAvif(url, "thumb"), 0, "a prepared variant is not encoded again");
+    // Hero responsive candidates now emit reading instead of duplicate image-1200, while legacy image-1200 URLs keep working.
+    const heroSet = proxiedImageSet(url, "hero")!;
+    assert.match(heroSet, /mode=reading&/);
+    assert.doesNotMatch(heroSet, /mode=image-1200&/);
+    const legacy1200 = await app.inject({ url: `/api/img-proxy?${new URLSearchParams({ u: url, mode: "image-1200", exp, sig: signature(url, "image-1200", exp) })}` });
+    const readingRes = await app.inject({ url: `/api/img-proxy?${new URLSearchParams({ u: url, mode: "reading", exp, sig: signature(url, "reading", exp) })}` });
+    assert.equal(legacy1200.statusCode, 200);
+    assert.equal(readingRes.statusCode, 200);
+    assert.deepEqual(legacy1200.rawPayload, readingRes.rawPayload, "legacy image-1200 and reading serve the same 1200px WebP rendition");
+    assert.equal(legacy1200.headers.etag, readingRes.headers.etag);
 
-  // A flat image is already a few bytes as WebP: the variant keeps it, for good, without queueing again.
-  const flat = `${base}/flat-image`;
-  const flatVariant = `/api/img-proxy?${new URLSearchParams({ u: flat, mode: "card-avif", exp, sig: signature(flat, "card", exp) })}`;
-  assert.equal(await convertAvif(flat, "card"), 0);
-  const kept = await app.inject({ url: flatVariant });
-  assert.equal(kept.headers["content-type"], "image/webp");
-  assert.doesNotMatch(String(kept.headers["cache-control"]), /max-age=60,/);
-  const requeued = await sql`SELECT 1 FROM pgboss.job WHERE name = ${QUEUES.prepareMedia} AND state = 'created' AND data->>'url' = ${flat}`;
-  assert.equal(requeued.length, 0);
+    // An animation's legacy -avif URL still serves the animation without error.
+    const gif = `${base}/tiny.gif`;
+    const gifVariant = await app.inject({ url: `/api/img-proxy?${new URLSearchParams({ u: gif, mode: "thumb-avif", exp, sig: signature(gif, "thumb", exp) })}` });
+    assert.deepEqual(gifVariant.rawPayload, tinyGif);
+  } finally {
+    await app.close();
+  }
+});
 
-  // An animation's variant is the animation, prepared the way animations are.
-  const gif = `${base}/tiny.gif`;
-  const gifVariant = await app.inject({ url: `/api/img-proxy?${new URLSearchParams({ u: gif, mode: "thumb-avif", exp, sig: signature(gif, "thumb", exp) })}` });
-  assert.deepEqual(gifVariant.rawPayload, tinyGif);
-  assert.equal(await convertAvif(gif, "thumb"), 0);
-  await app.close();
+test("GIF fetches negotiate image/gif, non-GIF .gif URLs skip MP4 queueing, X-Accel-Redirect and Range streaming avoid full reads, and surgical revocation keeps unrelated hot images", async () => {
+  const { default: Fastify } = await import("fastify");
+  const { registerMedia } = await import("../apps/api/src/routes/media.ts");
+  const { signature, GIF_VIDEO_MODE } = await import("@aihot/backend/media/imgproxy");
+  const { evictHotMediaByHashes, prepareGifVideo, prepareMediaFile } = await import("@aihot/backend/media/images");
+  const { mediaUrlHash } = await import("@aihot/backend/media/revocations");
+  const { QUEUES } = await import("@aihot/backend/jobs/queue");
+  const { sql } = await import("@aihot/backend/db");
+
+  // 1. Auto-format CDN serving WebP when Accept includes image/webp receives Accept: image/gif for .gif URLs.
+  const negotiated = `${base}/negotiated.gif`;
+  const negotiatedReading = await produceImage(negotiated, "reading");
+  assert.equal(negotiatedReading.type, "image/webp");
+  assert.equal(negotiatedReading.pendingVideo, true, "real GIF negotiated via Accept: image/gif queues MP4");
+
+  // 2. A static PNG masquerading at a .gif URL marks gif-video unavailable immediately without queueing media.prepare.
+  const fakeGif = `${base}/actually-png.gif`;
+  const fakeReading = await produceImage(fakeGif, "reading");
+  assert.equal(fakeReading.type, "image/webp");
+  assert.equal(fakeReading.pendingVideo, undefined, "non-GIF .gif URL must not queue MP4 transcode");
+  await prepareGifVideo(fakeGif); // idempotent no-op when already marked unavailable
+  const fakeQueued = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM pgboss.job WHERE name = ${QUEUES.prepareMedia} AND state = 'created' AND data->>'url' = ${fakeGif}`;
+  assert.equal(fakeQueued[0]!.n, 0);
+
+  const app = Fastify();
+  registerMedia(app);
+  const prevAccel = process.env.MEDIA_ACCEL_REDIRECT;
+  try {
+    const exp = String(Math.floor(Date.now() / 1000) + 3600);
+    // Requesting gif-video for an unavailable non-GIF returns cacheable 404 (stopping infinite 202 loops).
+    const fakeVideoUrl = `/api/img-proxy?${new URLSearchParams({ u: fakeGif, mode: GIF_VIDEO_MODE, exp, sig: signature(fakeGif, GIF_VIDEO_MODE, exp) })}`;
+    const fakeVideoRes = await app.inject({ url: fakeVideoUrl });
+    assert.equal(fakeVideoRes.statusCode, 404);
+    assert.match(String(fakeVideoRes.headers["cache-control"]), /^public, max-age=35\d\d|max-age=3600/);
+
+    // 3. X-Accel-Redirect fires only when MEDIA_ACCEL_REDIRECT=1 + X-Aihot-Accel: 1 + loopback peer,
+    // and disk-only hits never read the image bytes back into V8 heap.
+    const urlA = `${base}/accel-a.png`;
+    const urlB = `${base}/accel-b.png`;
+    const reqA = `/api/img-proxy?${new URLSearchParams({ u: urlA, mode: "card", exp, sig: signature(urlA, "card", exp) })}`;
+    const reqB = `/api/img-proxy?${new URLSearchParams({ u: urlB, mode: "card", exp, sig: signature(urlB, "card", exp) })}`;
+    // Populate both into disk & hot RAM caches without accel.
+    delete process.env.MEDIA_ACCEL_REDIRECT;
+    const directA = await app.inject({ url: reqA, headers: { "x-aihot-accel": "1" } });
+    assert.equal(directA.statusCode, 200);
+    assert.equal(directA.headers["x-accel-redirect"], undefined, "spoofed header ignored when MEDIA_ACCEL_REDIRECT is unset");
+    assert.ok(directA.rawPayload.length > 0);
+    const directB = await app.inject({ url: reqB });
+    assert.equal(directB.statusCode, 200);
+
+    // Enable MEDIA_ACCEL_REDIRECT=1: X-Aihot-Accel: 1 returns X-Accel-Redirect; missing header or non-loopback falls back to body.
+    process.env.MEDIA_ACCEL_REDIRECT = "1";
+    const accelA = await app.inject({ url: reqA, headers: { "x-aihot-accel": "1" } });
+    assert.equal(accelA.statusCode, 200);
+    const keyA = createHash("sha256").update(`card|${urlA}`).digest("hex");
+    assert.equal(accelA.headers["x-accel-redirect"], `/_internal_imgcache/${keyA.slice(0, 2)}/${keyA}`);
+    assert.equal(accelA.rawPayload.length, 0);
+    assert.equal(accelA.headers.etag, directA.headers.etag);
+    const nonLoopback = await app.inject({ url: reqA, headers: { "x-aihot-accel": "1" }, remoteAddress: "203.0.113.5" });
+    assert.equal(nonLoopback.headers["x-accel-redirect"], undefined, "non-loopback peer cannot trigger X-Accel-Redirect");
+    assert.deepEqual(nonLoopback.rawPayload, directA.rawPayload);
+
+    // 4. Surgical revocation evicts only urlA from hot RAM cache while keeping urlB warm in RAM,
+    // and disk-only prepareMediaFile returns body=undefined (no V8 heap read).
+    delete process.env.MEDIA_ACCEL_REDIRECT;
+    const hitsBefore = imageHits;
+    const keyAFile = path.join(dir, "imgcache", keyA.slice(0, 2), keyA);
+    evictHotMediaByHashes([mediaUrlHash(urlA)]);
+    const diskOnlyA = await prepareMediaFile(urlA, "card");
+    assert.equal(diskOnlyA.body, undefined, "disk-only finalized hit must not load file bytes into V8 heap");
+    const warmB = await prepareMediaFile(urlB, "card");
+    assert.ok(Buffer.isBuffer(warmB.body), "unrelated image B must remain in hot RAM cache after revoking A");
+    assert.equal(imageHits, hitsBefore, "neither disk-only A nor warm B refetched upstream");
+    await rm(keyAFile, { force: true });
+    await rm(`${keyAFile}.type`, { force: true });
+    await rm(`${keyAFile}.etag`, { force: true });
+    const afterA = await app.inject({ url: reqA });
+    assert.equal(afterA.statusCode, 200);
+    assert.equal(imageHits, hitsBefore + 1, "evicted image A was removed and refetched");
+
+    // 5. Legacy -avif and image-1200 URLs reuse existing legacy disk files when canonical renditions are absent and upstream is gone.
+    for (const [legacyMode, sigMode, urlPath, mime, payload] of [
+      ["card-avif", "card", "/gone?legacy=avif", "image/avif", Buffer.from("legacy-avif-bytes")],
+      ["image-1200", "image-1200", "/gone?legacy=1200", "image/gif", tinyGif],
+    ] as const) {
+      const deadUrl = `${base}${urlPath}`;
+      const legacyKey = createHash("sha256").update(`${legacyMode}|${deadUrl}`).digest("hex");
+      const legacyDir = path.join(dir, "imgcache", legacyKey.slice(0, 2));
+      const legacyFile = path.join(legacyDir, legacyKey);
+      await mkdir(legacyDir, { recursive: true });
+      await writeFile(legacyFile, payload);
+      await writeFile(`${legacyFile}.type`, mime);
+      const legacyRes = await app.inject({
+        url: `/api/img-proxy?${new URLSearchParams({ u: deadUrl, mode: legacyMode, exp, sig: signature(deadUrl, sigMode, exp) })}`,
+      });
+      assert.equal(legacyRes.statusCode, 200, `${legacyMode} must serve pre-existing legacy disk file even when upstream is 404`);
+      assert.equal(legacyRes.headers["content-type"], mime);
+      assert.deepEqual(legacyRes.rawPayload, payload);
+    }
+
+    // 6. Mid-rename stale metadata (WebP bytes paired with stale image/svg+xml .type and old-size .etag)
+    // must bypass the zero-copy fast path and sniff actual WebP magic bytes instead of caching image/svg+xml.
+    const raceUrl = `${base}/svg-to-webp-race.svg`;
+    const raceKey = createHash("sha256").update(`card|${raceUrl}`).digest("hex");
+    const raceDir = path.join(dir, "imgcache", raceKey.slice(0, 2));
+    const raceFile = path.join(raceDir, raceKey);
+    const raceWebp = await sharp(png).resize({ width: 336 }).webp().toBuffer();
+    await mkdir(raceDir, { recursive: true });
+    await writeFile(raceFile, raceWebp);
+    await writeFile(`${raceFile}.type`, "image/svg+xml");
+    await writeFile(`${raceFile}.etag`, `${raceWebp.length + 1024}\timage/svg+xml\t"stale-svg-etag"`);
+    const raceHit = await prepareMediaFile(raceUrl, "card");
+    assert.equal(raceHit.type, "image/webp", "mismatched .etag sidecar must not cache stale image/svg+xml for WebP bytes");
+  } finally {
+    if (prevAccel === undefined) delete process.env.MEDIA_ACCEL_REDIRECT;
+    else process.env.MEDIA_ACCEL_REDIRECT = prevAccel;
+    await app.close();
+  }
 });
 
 test("body GIFs load only their poster until playback; full feeds and publisher links keep their target", async () => {
@@ -703,4 +873,110 @@ test("a large GIF can become a reading preview while its raw bytes remain over t
   assert.ok(preview.body.length < 30_000);
   assert.equal(preview.pendingVideo, true);
   await assert.rejects(produceImage(url, "full"), /Response too large/);
+});
+
+test("GIFs beyond the conversion budget become unavailable while temporary upstream failures remain retryable", async () => {
+  const { locateGifVideo, prepareGifVideo, prepareMediaFile } = await import("@aihot/backend/media/images");
+  const oversized = base + "/oversized-source.gif";
+  assert.equal((await locateGifVideo(oversized)).status, "pending");
+  await prepareGifVideo(oversized);
+  assert.equal((await locateGifVideo(oversized)).status, "unavailable");
+  await prepareGifVideo(oversized);
+  await assert.rejects(prepareMediaFile(oversized, "full"), /Response too large/);
+
+  const temporary = base + "/oversized-error.gif";
+  await assert.rejects(prepareGifVideo(temporary), /Response too large/);
+  assert.equal((await locateGifVideo(temporary)).status, "pending");
+});
+
+test("still images above IMAGE_MAX_PIXELS and truncated GIFs are rejected, cached GIF reading posters keep pendingVideo, and prepareArticleMedia defers AVIF and extra body images", async () => {
+  const { IMAGE_MAX_PIXELS, resizeImage } = await import("@aihot/backend/media/images");
+  const { prepareArticleMedia } = await import("@aihot/backend/jobs/media");
+  const { upsertMaterial } = await import("@aihot/backend/content/materials");
+  const { publishArticle } = await import("@aihot/backend/publication/publish");
+  const { QUEUES } = await import("@aihot/backend/jobs/queue");
+  const { sql } = await import("@aihot/backend/db");
+  const { CATEGORY_KEYS } = await import("@aihot/contracts/taxonomy");
+
+  // Patch only the PNG IHDR width/height to 10000×10000 (100M > 64M pixels) so libvips refuses before allocating.
+  const hugePng = Buffer.from(await sharp({ create: { width: 1, height: 1, channels: 3, background: "#000" } }).png().toBuffer());
+  hugePng.writeUInt32BE(10_000, 16);
+  hugePng.writeUInt32BE(10_000, 20);
+  hugePng.writeUInt32BE(crc32(hugePng.subarray(12, 29)) >>> 0, 29);
+  assert.ok(10_000 * 10_000 > IMAGE_MAX_PIXELS);
+  await assert.rejects(resizeImage(hugePng, "image/png", "full"), /pixel limit/i);
+
+  // A truncated GIF carrying a valid 13+ byte GIF89a header must still fail validation rather than cache corrupt bytes.
+  await assert.rejects(resizeImage(tinyGif.subarray(0, 20), "image/gif", "thumb"), /corrupt|gif/i);
+
+  // Cached reading preview for a GIF still reports pendingVideo until its MP4 exists on disk, then clears once built.
+  const gifUrl = `${base}/anim.gif?cached-pending=1`;
+  const firstReading = await produceImage(gifUrl, "reading");
+  assert.equal(firstReading.pendingVideo, true);
+  const cachedReading = await produceImage(gifUrl, "reading");
+  assert.equal(cachedReading.pendingVideo, true, "disk-cached GIF reading poster keeps pendingVideo until MP4 is built");
+  const builtReading = await produceImage(`${base}/anim.gif`, "reading");
+  assert.equal(builtReading.pendingVideo, undefined, "once MP4 exists on disk, cached reading poster clears pendingVideo");
+
+  // If the upstream GIF disappears permanently (404) before MP4 encoding, prepareGifVideo marks it unavailable
+  // so subsequent cached reading hits stop re-queueing doomed transcode jobs.
+  const { clearHotMediaCaches, prepareGifVideo } = await import("@aihot/backend/media/images");
+  const goneGifUrl = `${base}/gone-after-reading.gif`;
+  assert.equal((await produceImage(goneGifUrl, "reading")).pendingVideo, true);
+  clearHotMediaCaches();
+  await prepareGifVideo(goneGifUrl);
+  assert.equal((await produceImage(goneGifUrl, "reading")).pendingVideo, undefined, "permanently unavailable GIF stops re-queueing mp4 transcodes");
+
+  const src = `media-lazy-${randomBytes(4).toString("hex")}`;
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, site_fulltext, syndicate_fulltext)
+    VALUES (${src}, 'Lazy media', 'rss', 'T1', 'editorial', true, true)`;
+  const xSrc = `media-lazy-x-${randomBytes(4).toString("hex")}`;
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, site_fulltext, syndicate_fulltext)
+    VALUES (${xSrc}, 'Lazy X media', 'x_search', 'T1', 'editorial', true, true)`;
+  const cardPhoto = `${base}/photo.jpg?lazy=card`;
+  const leadGif = `${base}/anim.gif?lazy=lead`;
+  const secondUrl = `${base}/second-body.jpg`;
+  const key = (m: string, u: string) => {
+    const h = createHash("sha256").update(`${m}|${u}`).digest("hex");
+    return path.join(dir, "imgcache", h.slice(0, 2), h);
+  };
+
+  // 1. AVIF-eligible feed photo (thumb/card): warms JPEG/WebP renditions without eager AVIF encoding.
+  const { articleId: xArticleId } = await upsertMaterial({
+    sourceId: xSrc, url: `https://x.com/lazy/status/${randomBytes(4).toString("hex")}`, title: "Lazy X photo",
+    bodyText: "Post with photo",
+    xPost: {
+      tweetId: "999001", handle: "lazy", authorName: "Lazy", text: "Post with photo",
+      media: [{ kind: "image", url: cardPhoto, width: 1600, height: 900 }],
+    },
+    bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+  });
+  await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected)
+    VALUES (${xArticleId}, 1, 'rule', 'pass', ${CATEGORY_KEYS[0]!}, '延迟 AVIF 卡片', '摘要', 90, true)`;
+  await publishArticle(xArticleId, { releasedAt: new Date(Date.now() - 60_000) });
+  const warmedX = await prepareArticleMedia(xArticleId);
+  assert.equal(warmedX.failed, 0);
+  assert.equal(warmedX.avifSaved, 0);
+  assert.ok(await readFile(key("thumb", cardPhoto)).then(() => true, () => false), "AVIF-eligible thumb rendition is warmed");
+  assert.equal(await readFile(key("thumb-avif", cardPhoto)).then(() => true, () => false), false, "thumb-avif is deferred until first reader request");
+
+  // 2. Article body with lead GIF + second image: warms only lead reading poster, queues async mp4, defers second image.
+  const { articleId } = await upsertMaterial({
+    sourceId: src, url: `https://example.org/${src}`, title: "Lazy media article",
+    bodyText: "Lead and second body images.",
+    bodyHtml: `<figure><img src="${leadGif}" width="800" height="400"></figure><figure><img src="${secondUrl}" width="800" height="400"></figure>`,
+    bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+  });
+  await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected)
+    VALUES (${articleId}, 1, 'rule', 'pass', ${CATEGORY_KEYS[0]!}, '延迟 AVIF 验证', '摘要', 90, true)`;
+  await publishArticle(articleId, { releasedAt: new Date(Date.now() - 60_000) });
+
+  const warmed = await prepareArticleMedia(articleId);
+  assert.equal(warmed.renditions, 1, "only the lead reading image is warmed on the worker");
+  assert.equal(warmed.failed, 0);
+  assert.equal(warmed.avifSaved, 0);
+  assert.ok(await readFile(key("reading", leadGif)).then(() => true, () => false), "lead GIF reading poster is warmed");
+  assert.equal(await readFile(key("reading", secondUrl)).then(() => true, () => false), false, "subsequent body images wait for first reader");
+  const queuedMp4 = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM pgboss.job WHERE name = ${QUEUES.prepareMedia} AND state = 'created' AND data->>'format' = 'mp4' AND data->>'url' = ${leadGif}`;
+  assert.equal(queuedMp4[0]!.n, 1, "lead GIF poster warming queues async mp4 transcoding");
 });

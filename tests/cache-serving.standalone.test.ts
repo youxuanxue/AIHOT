@@ -3,22 +3,39 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
-import Fastify from "fastify";
+import Fastify, { type InjectOptions } from "fastify";
 import { z } from "zod";
 import { gunzipSync, brotliDecompressSync } from "node:zlib";
-import { originCacheKey, pageCacheKey, shouldEvictPath } from "@aihot/contracts/http-cache";
+import { isHistoricalDetail, originCacheKey, pageCacheKey, PREFIXED_CACHE_SCOPES, shouldEvictPath, STATIC_CACHE_SCOPES } from "@aihot/contracts/http-cache";
 import { ResponseStore, type CachedResponse } from "@aihot/contracts/response-cache";
 import { resolveRedirect } from "@aihot/contracts/http-policy";
 import { installModules } from "@aihot/backend/modules";
-import { dispatchLocalCacheInvalidation } from "@aihot/backend/lib/cache-notify";
+import { dispatchLocalCacheInvalidation, matchesCacheScope } from "@aihot/backend/lib/cache-notify";
 import { mcpToolName } from "@aihot/contracts/mcp";
 import { attachOriginCache, isInternalPrefresh } from "../apps/api/src/http/origin-cache.ts";
-import { strictQuery } from "../apps/api/src/http/respond.ts";
+import { strictQuery, weakEtag } from "../apps/api/src/http/respond.ts";
 import { buildApp } from "../apps/api/src/app.ts";
 import { buildMediaApp } from "../apps/api/src/media-main.ts";
 import { registerOg } from "../apps/api/src/routes/og.ts";
 import { registerMcp } from "../apps/api/src/routes/mcp.ts";
 import { pollFor } from "./poll.ts";
+
+test("live UTF-8 responses and prebuilt bytes share their historical weak ETag format", () => {
+  const text = "reader 报道\n";
+  const bytes = Buffer.from(text);
+  assert.equal(weakEtag("lb", text), 'W/"lb-f0148026ff470175"');
+  assert.equal(weakEtag("lb", bytes), weakEtag("lb", text));
+  assert.equal(weakEtag(null, bytes), 'W/"f0148026ff470175"');
+  assert.equal(weakEtag("", text), 'W/"-f0148026ff470175"');
+});
+
+test("only valid article and report dates at least one day old get longer cache lifetimes", () => {
+  const now = Date.parse("2026-01-02T00:00:00Z");
+  assert.ok(isHistoricalDetail("2026-01-01T08:00:00+08:00", now));
+  for (const date of ["2026-01-01T00:00:00.001Z", "2026-01-03", "unknown", null, undefined]) {
+    assert.equal(isHistoricalDetail(date, now), false);
+  }
+});
 
 test("scope matching covers both languages, feeds, pages, JSON and Agent Markdown", () => {
   for (const path of ["/", "/_.data", "/en", "/en/", "/en.data", "/api/v1/hot-topics", "/api/site/hot", "/api/site/groups/abc/reports",
@@ -36,14 +53,55 @@ test("scope matching covers both languages, feeds, pages, JSON and Agent Markdow
   assert.equal(shouldEvictPath("/daily/2026-10-01", "lists"), false);
   assert.equal(shouldEvictPath("/api/v1/agent/daily/2026-10-01", "lists"), false);
   assert.equal(shouldEvictPath("/api/v1/agent/leaderboard", "lists"), false);
+  for (const path of ["/topics", "/topics.data", "/topics/openai", "/topics/openai.data", "/en/topics", "/en/topics.data", "/en/topics/openai", "/en/topics/openai.data", "/api/site/topics", "/api/site/topics/openai", "/api/site/en/topics", "/api/site/en/topics/openai", "/leaderboard", "/en/leaderboard", "/leaderboard.md", "/api/site/leaderboard/boards", "/sitemap.xml"]) {
+    assert.ok(shouldEvictPath(path, "leaderboard"), path);
+  }
+  assert.equal(shouldEvictPath("/daily/2026-10-01", "leaderboard"), false);
   assert.equal(shouldEvictPath("/leaderboard", "reset:codex"), false);
+  for (const path of ["/", "/all", "/items/abc", "/daily/2026-10-01", "/api/v1/hot-topics", "/api/site/items/abc"]) {
+    assert.equal(shouldEvictPath(path, "media-revocations"), false, `media-revocations must not evict ${path}`);
+  }
+  // "hot" scope evicts ONLY hot exits (and search suggestions / agent hot / MCP hot-topics), never home/all/v1-items/feeds/sitemap/reports.
+  for (const path of ["/hot", "/hot.data", "/en/hot", "/en/hot.data", "/api/site/hot", "/api/site/en/hot",
+    "/api/v1/hot-topics", "/api/v1/agent/hot", "/api/site/search/suggestions", "/api/site/en/search/suggestions"]) {
+    assert.ok(shouldEvictPath(path, "hot"), `hot must evict ${path}`);
+  }
+  for (const path of ["/", "/_.data", "/en", "/all", "/en/all", "/api/site/timeline", "/api/site/pool",
+    "/api/v1/items", "/api/v1/agent/latest", "/feed.xml", "/sitemap.xml", "/daily/2026-10-01", "/leaderboard", "/free-tokens"]) {
+    assert.equal(shouldEvictPath(path, "hot"), false, `hot must not evict ${path}`);
+  }
+  // Mechanical exhaustiveness guard: every declared PublicCacheScope (other than "all") must have an
+  // explicit branch in shouldEvictPath and matchesCacheScope instead of falling through to fail-closed full-site wipe.
+  const sentinelPath = "/__unrelated_sentinel_path__";
+  for (const scope of STATIC_CACHE_SCOPES) {
+    if (scope === "all") {
+      assert.equal(shouldEvictPath(sentinelPath, scope), true);
+      assert.equal(matchesCacheScope(scope, ["__sentinel__"], false), true);
+      continue;
+    }
+    assert.equal(shouldEvictPath(sentinelPath, scope), false, `static scope "${scope}" fell through to fail-closed full-site eviction`);
+    assert.equal(matchesCacheScope(scope, ["__sentinel__"], false), false, `static scope "${scope}" fell through to fail-closed read-model reset`);
+  }
+  for (const prefix of PREFIXED_CACHE_SCOPES) {
+    const sample = `${prefix}sample-id`;
+    assert.equal(shouldEvictPath(sentinelPath, sample), false, `prefixed scope "${sample}" fell through to fail-closed full-site eviction`);
+    assert.equal(matchesCacheScope(sample, ["__sentinel__"], false), false, `prefixed scope "${sample}" fell through to fail-closed read-model reset`);
+  }
+  // Unknown and empty scopes still fail closed.
+  for (const unknown of ["", "future-unhandled-scope", "article:", "content-wide:"]) {
+    assert.equal(shouldEvictPath(sentinelPath, unknown), true, `unknown/empty scope "${unknown}" must fail closed`);
+    assert.equal(matchesCacheScope(unknown, ["__sentinel__"], false), true, `unknown/empty scope "${unknown}" must fail closed`);
+  }
 });
 
 test("cache keys preserve data selectors and distinguish strict query errors", () => {
   for (const path of ["/feed.xml", "/en/feed/full.xml", "/aihot-skill/install.sh", "/.well-known/security.txt", "/sitemaps/a.xml", "/contact/qr",
+    "/leaderboard.md", "/leaderboard/prices.md", "/leaderboard/category/coding.md", "/leaderboard/category/coding/prices.md", "/leaderboard/claude-opus-5-5.md", "/en/leaderboard.md",
+    "/api/site/leaderboard/boards", "/api/site/en/leaderboard/boards", "/api/site/leaderboard/models/foo", "/api/site/en/leaderboard/models/foo", "/api/site/leaderboard/sources", "/api/site/leaderboard/rules",
     "/api/site/search/suggestions", "/api/site/en/reports/daily/latest-page", "/api/site/en/items/abc/original"]) {
-    assert.equal(originCacheKey(path, "?ref=a&x=9"), path);
+    assert.equal(originCacheKey(path, "?ref=a&x=9&cb=rand"), path);
   }
+  assert.equal(originCacheKey("/api/site/leaderboard/boards", "?x=%00"), null);
   for (const [path, query, expected] of [
     ["/api/site/en/timeline", "?tag=x&foo=1&cursor=y", "?cursor=y&tag=x"],
     ["/api/site/pool", "?tag=x&q=y&page=2&extra=a", "?page=2&q=y&tag=x"],
@@ -56,8 +114,9 @@ test("cache keys preserve data selectors and distinguish strict query errors", (
   assert.equal(originCacheKey("/api/site/hot", "?x=%00"), null);
   assert.equal(originCacheKey("/api/site/items/abc", "?%00=1"), null);
   assert.equal(originCacheKey("/api/v1/selected/snapshot", "?page=cursor"), null);
-  for (const path of ["/hot", "/en/changelog.data", "/en/story/abc", "/daily/archive", "/topics/a/page/2.data"]) {
-    assert.equal(pageCacheKey(path, "?foo=y&ref=a"), path);
+  for (const path of ["/hot", "/en/changelog.data", "/en/story/abc", "/daily/archive", "/topics/a/page/2.data",
+    "/leaderboard", "/leaderboard.data", "/en/leaderboard", "/en/leaderboard/prices.data", "/leaderboard/category/coding", "/leaderboard/claude-opus-5-5", "/en/leaderboard/rules.data"]) {
+    assert.equal(pageCacheKey(path, "?foo=y&ref=a&cb=rand&from=coding"), path);
   }
   assert.equal(pageCacheKey("/en.data", "?utm_ref=y&q=hello&channel=x"), "/en.data?channel=x&q=hello");
   assert.equal(pageCacheKey("/all", "?foo=y&page=2&tag=x"), "/all?page=2&tag=x");
@@ -69,17 +128,34 @@ test("query permutations share a handler while duplicate, unknown and cursor par
   const cache = attachOriginCache(app, { listenDb: false });
   t.after(() => app.close());
   let reads = 0;
+  let lbReads = 0;
   app.get("/api/v1/items", async (req, reply) => {
     reads++;
     try { strictQuery(req, ["mode", "window"]); } catch { return reply.code(400).send(); }
     return reply.header("cache-control", "public, max-age=60").send("ok");
   });
   app.get("/api/v1/selected/snapshot", async (_req, reply) => reply.header("cache-control", "public, max-age=60").send("ok"));
+  app.get("/leaderboard.md", async (_req, reply) => {
+    lbReads++;
+    return reply.header("cache-control", "public, max-age=120, s-maxage=3600").type("text/markdown; charset=utf-8").send("# board");
+  });
+  app.get("/api/site/leaderboard/boards", async (_req, reply) => {
+    lbReads++;
+    return reply.header("cache-control", "public, max-age=120, s-maxage=3600").send({ ok: true });
+  });
   for (const query of ["mode=all&window=24h", "window=24h&mode=all"]) assert.equal((await app.inject("/api/v1/items?" + query)).statusCode, 200);
   assert.equal(reads, 1);
+  // Random cache-buster queries on leaderboard Markdown and site JSON must hit the cached object once.
+  for (const u of ["/leaderboard.md", "/leaderboard.md?cb=1", "/leaderboard.md?cb=2&v=rand"]) {
+    assert.equal((await app.inject(u)).statusCode, 200);
+  }
+  for (const u of ["/api/site/leaderboard/boards", "/api/site/leaderboard/boards?cb=1", "/api/site/leaderboard/boards?foo=bar"]) {
+    assert.equal((await app.inject(u)).statusCode, 200);
+  }
+  assert.equal(lbReads, 2);
   for (const query of ["mode=all&window=24h&b=1", "mode=all&window=24h&mode=all"]) assert.equal((await app.inject("/api/v1/items?" + query)).statusCode, 400);
   await app.inject("/api/v1/selected/snapshot?page=cursor");
-  assert.equal(cache.stats().entries, 1);
+  assert.equal(cache.stats().entries, 3);
 });
 
 test("narrow invalidation affects only matching active misses, whose followers share one retry", async (t) => {
@@ -105,6 +181,11 @@ test("narrow invalidation affects only matching active misses, whose followers s
   assert.equal((await unrelated).headers["cache-control"], "public, max-age=60");
   assert.equal((await app.inject("/daily/2026-10-01")).body, "1");
   assert.deepEqual([...calls.values()].sort(), [1, 2]);
+
+  // media-revocations must never evict OriginCache HTTP entries or trigger SSE page-cache wipes.
+  cache.invalidate("media-revocations");
+  assert.equal((await app.inject("/daily/2026-10-01")).body, "1");
+  assert.equal(calls.get("/daily/2026-10-01"), 1);
 });
 
 test("identity and 304 allocate no compressed bytes, each requested encoding is stored once", async (t) => {
@@ -226,27 +307,81 @@ test("hot entries refresh inside the deadline and an expired entry never answers
   assert.equal((await get()).body[0], "4", "late refresh cannot overwrite a newer miss");
 });
 
-test("batched counts require direct loopback, validate the whole batch and preserve each status", async (t) => {
-  const reads: unknown[] = [];
-  installModules([{ name: "capture", on: { requestAnswered(req, reply, path) {
-    reads.push([req.method, req.headers["user-agent"], req.headers["x-aihot-ssr"], req.headers["x-aihot-ssr-status"], req.socket.remoteAddress, reply.statusCode, path]);
-  } } }]);
-  const app = await buildApp();
-  t.after(async () => { await app.close(); installModules([]); });
-  const item = { headers: {}, count: 3, status: 304 };
-  const send = (items: unknown[], headers: Record<string, string> = {}, remoteAddress = "::1") =>
-    app.inject({ method: "POST", url: "/api/internal/bot-reads", payload: { items }, headers, remoteAddress });
-  for (const ip of ["::1", "::ffff:127.0.0.1", "127.0.0.1"]) assert.equal((await send([item], {}, ip)).statusCode, 204);
-  for (const name of ["x-forwarded-for", "x-real-ip"]) assert.equal((await send([item], { [name]: "" })).statusCode, 404);
-  assert.equal((await send([item], {}, "192.0.2.1")).statusCode, 404);
-  for (const bad of [{ count: 0 }, { count: 100001 }, { count: 1.2 }, { status: 99 }, { status: 600 }, { status: "200" }, { headers: { x: 2 } }]) {
-    assert.equal((await send([item, { ...item, ...bad }])).statusCode, 400);
+test("every refresh has its own abort signal, so a finished page can be collected, and closing aborts the one in flight", async (t) => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const app = Fastify();
+  const inject = app.inject.bind(app) as (options: InjectOptions) => ReturnType<typeof app.inject>;
+  const signals: AbortSignal[] = [];
+  t.mock.method(app, "inject", (options: InjectOptions) => {
+    if (options.signal) signals.push(options.signal as AbortSignal);
+    return inject(options);
+  });
+  attachOriginCache(app, { listenDb: false, prefreshMinTtlSec: 2 });
+  let hits = 0;
+  const gate = Promise.withResolvers<void>();
+  app.get("/test", async (req, reply) => {
+    const body = String(++hits);
+    if (isInternalPrefresh(req) && signals.length === 2) await gate.promise;
+    return reply.header("cache-control", "public, max-age=5").send(body);
+  });
+  const get = () => inject({ url: "/test" });
+  await get();
+  for (const round of [1, 2]) {
+    await get();
+    now += 4_000;
+    await get();
+    await pollFor(() => hits === round + 1, `refresh ${round}`);
+    await pollFor(async () => round === 2 || (await get()).body === "2", "replacement visible");
   }
-  assert.equal((await send(Array(501).fill(item))).statusCode, 400);
-  assert.deepEqual(reads, Array.from({ length: 9 }, () => ["GET", "node", "1", "304", "127.0.0.1", 200, "/api/site/meta"]));
+  assert.equal(signals.length, 2);
+  assert.notEqual(signals[0], signals[1]);
+  await Promise.all([app.close(), pollFor(() => signals[1]!.aborted, "refresh in flight aborted").then(() => gate.resolve())]);
+  assert.equal(signals[0]!.aborted, false);
+});
+
+test("retired internal bot-reads endpoint stays 404, central web redirects skip analytics, and app/media keep aligned HTTP timeouts", async (t) => {
+  const recorded: Array<[string, number]> = [];
+  installModules([{ name: "capture-redirect", on: { requestAnswered(_req, reply, pathname) { recorded.push([pathname, reply.statusCode]); } } }]);
+  const app = await buildApp();
   const media = await buildMediaApp();
-  t.after(() => media.close());
+  t.after(async () => { await app.close(); await media.close(); installModules([]); });
+  const retired = await app.inject({ method: "POST", url: "/api/internal/bot-reads", payload: { items: [] } });
+  assert.equal(retired.statusCode, 404);
+  for (const path of ["/about/", "/terms/"]) {
+    const res = await app.inject({ method: "GET", url: path, headers: { "user-agent": "Googlebot/2.1" } });
+    assert.equal(res.statusCode, 301, path);
+  }
+  assert.equal(recorded.some(([p]) => p === "/about/" || p === "/terms/"), false, "central web redirects must not enter bot-read analytics");
   for (const { server } of [app, media]) assert.deepEqual([server.keepAliveTimeout, server.headersTimeout, server.requestTimeout], [65000, 66000, 65000]);
+});
+
+test("API and media keep their own request limits, diagnostics and discovery responses", async (t) => {
+  const errors: string[] = [];
+  installModules([{ name: "capture-errors", on: { serverError({ source, path, reqId }) {
+    errors.push(`${source} ${path} ${reqId}`);
+  } } }]);
+  t.after(() => installModules([]));
+  for (const service of ["api", "media"] as const) {
+    const app = service === "api" ? await buildApp() : await buildMediaApp();
+    t.after(() => app.close());
+    app.get("/failure", async () => { throw new Error("test failure"); });
+    app.post("/upload", async () => "accepted");
+    const res = await app.inject({ url: "/failure?token=secret", headers: { "x-request-id": "test.id-01" } });
+    assert.equal(res.statusCode, 503);
+    assert.equal(res.headers["retry-after"], "30");
+    assert.equal(res.json().requestId, "test.id-01");
+    const invalid = await app.inject({ url: "/api/unknown", headers: { "x-request-id": "short" } });
+    assert.equal(invalid.statusCode, 404);
+    assert.equal(invalid.json().code, "not_found");
+    assert.notEqual(invalid.json().requestId, "short");
+    const large = await app.inject({ method: "POST", url: "/upload", payload: { text: "a".repeat(1024 * 1024) } });
+    assert.equal(large.statusCode, service === "api" ? 200 : 413);
+    const probe = await app.inject({ url: "/.well-known/openid-configuration" });
+    assert.equal(probe.statusCode, 404);
+    assert.equal(probe.body, service === "api" ? '{"error":"not_found"}' : "Not found");
+  }
+  assert.deepEqual(errors, ["api /failure test.id-01", "media /failure test.id-01"]);
 });
 
 test("clean ASCII needs no pasted-tail correction; trailing dots, punctuation and malformed escapes retain their semantics", () => {
@@ -255,10 +390,13 @@ test("clean ASCII needs no pasted-tail correction; trailing dots, punctuation an
   for (const path of ["/api/v1/items!", "/og/pages/a!", "/feed/b!", "/example/a%E3%80", "/topics/%E6%99%BA"]) assert.equal(resolveRedirect(path, ""), null);
 });
 
-test("only expired image addresses have a cacheable refusal, even with a matching validator", async (t) => {
+test("expired and deterministic invalid image refusals carry bounded public cache headers without validators, while malformed queries stay no-store", async (t) => {
   const app = await buildMediaApp();
   t.after(() => app.close());
-  for (const [exp, reason, cc] of [["1700000000", "expired", "public, max-age=86400"], ["4102444800", "invalid", "no-store"]]) {
+  for (const [exp, reason, cc] of [
+    ["1700000000", "expired", "public, max-age=86400, s-maxage=86400"],
+    ["4102444800", "invalid", "public, max-age=300, s-maxage=300"],
+  ]) {
     const result = await app.inject({
       url: "/api/img-proxy?u=https%3A%2F%2Fexample.org%2Fimage.jpg&mode=card&sig=wrong&exp=" + exp,
       headers: { "if-none-match": "*" },
@@ -269,6 +407,15 @@ test("only expired image addresses have a cacheable refusal, even with a matchin
     assert.equal(result.headers.etag, undefined);
     assert.equal(result.body, "forbidden\n");
   }
+  const missing = await app.inject({ url: "/api/img-proxy?u=https%3A%2F%2Fexample.org%2Fimage.jpg", headers: { "if-none-match": "*" } });
+  assert.equal(missing.statusCode, 400);
+  assert.equal(missing.headers["x-img-proxy-sig"], "invalid");
+  assert.equal(missing.headers["cache-control"], "public, max-age=300, s-maxage=300");
+  assert.equal(missing.headers.etag, undefined);
+  const duplicate = await app.inject({ url: "/api/img-proxy?u=https%3A%2F%2Fexample.org%2Fa.jpg&u=https%3A%2F%2Fexample.org%2Fb.jpg" });
+  assert.equal(duplicate.statusCode, 400);
+  assert.equal(duplicate.headers["x-img-proxy-sig"], "invalid");
+  assert.equal(duplicate.headers["cache-control"], "no-store");
 });
 
 test("MCP module answers survive unrelated lists and reports, and change immediately on their own scope", async (t) => {

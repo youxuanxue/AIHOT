@@ -21,6 +21,8 @@ interface FindingFields {
   since?: Date;
   /** New evidence after a dated closure reopens a source follow-up under the same key. */
   observedAt?: Date;
+  /** How near its end something running out is, smaller being nearer: told again when it falls below what was last told. */
+  stage?: number;
   /**
    * The owner hears of it at once even while an agent takes the alerts (operations/alerts.ts): only the owner
    * can act (paying, renewing, a device beside them), or what would act has stopped (the whole site, the
@@ -28,6 +30,11 @@ interface FindingFields {
    * top-up), so the agent is not woken for it. "private" also limits delivery to the owner's private chat.
    */
   owner?: true | "only" | "private";
+  /**
+   * For what nobody here can act on, such as a provider's outage: the owner is told only once it has lasted this
+   * long, counted from the round that first found it, without reminders; its recovery only if it was told.
+   */
+  tellAfter?: number;
   /**
    * The agent is the one to act: whenever the owner is messaged about it, the agent is woken first and the
    * message says so instead of asking him to pass it on (operations/alerts.ts).
@@ -41,10 +48,12 @@ interface FindingFields {
    */
   agentOnly?: true;
   /**
-   * How long it must stay gone before its recovery is told; back within that time it is the same incident and
-   * nothing is sent (operations/alerts.ts). For problems that come and go, such as a provider's outage.
+   * How long it must stay gone before it is over; back within that time it is the same incident and nothing is
+   * sent (operations/alerts.ts). For problems that come and go, such as a provider's outage.
    */
   settles?: number;
+  /** Told once at each level: no reminder while it stays open. */
+  once?: true;
 }
 
 /**

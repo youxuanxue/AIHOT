@@ -1,5 +1,6 @@
 // What the judging steps read about an article: loaded once per analysis and rendered per step.
-import { forEachConcurrent, HttpStatusError } from "../lib/http-fetch.ts";
+import { createHash } from "node:crypto";
+import { forEachConcurrent } from "../lib/http-fetch.ts";
 import sharp from "sharp";
 import { describePublicationTime } from "../sources/dates.ts";
 import { sourceFetchesBody } from "../sources/uses.ts";
@@ -7,9 +8,9 @@ import { sql } from "../db.ts";
 import { collapseWhitespace, htmlBlockText, mergeDistinctText, truncate } from "../lib/text.ts";
 import { produceImage, rasterImage, SVG_PASSTHROUGH_MAX_BYTES } from "../media/images.ts";
 import { editorialPolicy } from "../modules.ts";
-import type { EditorialLoadedImages } from "./policy.ts";
+import type { EditorialLoadedImages, EditorialLoadImagesOptions } from "./policy.ts";
 import type { ContentPart } from "../providers/llm.ts";
-import { MAX_BODY_CHARS } from "./writing.ts";
+import { truncateBodyHeadTail } from "./writing.ts";
 import { withXArticle } from "../content/posts.ts";
 import { collectImageUrls, htmlAltText, mediaAltText } from "../content/presentation.ts";
 
@@ -45,9 +46,13 @@ export interface AnalyzeInputArticle {
     ownerEntityId?: string | null;
     /** The source asks for the article page (fetchPublicContent, detail pages, web listings). */
     fetchesBody?: boolean;
+    /** Whether the source licence permits displaying full text on site (sources.site_fulltext). */
+    siteFulltext?: boolean;
   };
   /** Stored Chinese translation of the body (e.g. a full post whose original was truncated). */
   translationZh?: string | null;
+  /** Readers have had it in 精选 and its latest judgement still selected it (runSelectionScores). */
+  standing?: boolean;
 }
 
 export async function loadAnalyzeInput(articleId: string): Promise<AnalyzeInputArticle | null> {
@@ -56,12 +61,14 @@ export async function loadAnalyzeInput(articleId: string): Promise<AnalyzeInputA
     id: string; revision: number; title: string; url: string; author: string | null; published_at: Date | null; publication_time: string | null; discovered_at: Date;
     body_text: string | null; body_html: string | null; excerpt: string | null; body_status: string; x_post: Record<string, any> | null; x_article: { title?: string; text?: string; html?: string } | null;
     cover: Record<string, any> | null; media: Array<Record<string, any>>; source_name: string; source_kind: string; tier: string; selection_class: string | null; source_tags: string[]; owner_entity_id: string | null;
-    config: Record<string, any>; translation_zh: string | null;
+    site_fulltext: boolean; config: Record<string, any>; translation_zh: string | null; standing: boolean | null;
   }[]>`
     SELECT a.id, a.revision, a.title, a.url, a.author, a.published_at, a.publication_time, a.discovered_at, a.body_text, a.excerpt, a.body_status, a.x_post, a.x_article, a.media,
            ${review ? sql`a.body_html, a.cover` : sql`NULL AS body_html, NULL AS cover`},
-           s.name AS source_name, s.kind AS source_kind, s.tier, s.selection_class, s.tags AS source_tags, s.owner_entity_id, s.config,
-           tr.body_text AS translation_zh
+           s.name AS source_name, s.kind AS source_kind, s.tier, s.selection_class, s.tags AS source_tags, s.owner_entity_id, s.site_fulltext, s.config,
+           tr.body_text AS translation_zh,
+           (EXISTS (SELECT 1 FROM selected_state st WHERE st.article_id = a.id)
+             AND (SELECT x.selected FROM analyses x WHERE x.article_id = a.id ORDER BY x.input_revision DESC, x.id DESC LIMIT 1)) AS standing
     FROM articles a JOIN sources s ON s.id = a.source_id
     LEFT JOIN translations tr ON tr.article_id = a.id AND tr.lang = 'zh' AND tr.revision >= a.revision
     WHERE a.id = ${articleId}`;
@@ -81,8 +88,10 @@ export async function loadAnalyzeInput(articleId: string): Promise<AnalyzeInputA
     source: {
       name: row.source_name, kind: row.source_kind, tier: row.tier, selectionClass: row.selection_class, firstParty: row.tier === "T1", tags: row.source_tags, ownerEntityId: row.owner_entity_id,
       fetchesBody: sourceFetchesBody(row.source_kind, row.config),
+      siteFulltext: row.site_fulltext,
     },
     translationZh: row.translation_zh,
+    standing: row.standing === true,
   };
 }
 
@@ -92,9 +101,9 @@ const KIND_LABEL: Record<string, string> = {
 
 /** The material as the structure step reads it (source facts, text, link). */
 export function buildMaterial(a: AnalyzeInputArticle): string {
-  // Conditions often occur at the end of an announcement. Use the existing body budget instead of
-  // only its lead; beyond it, state the missing tail so it is not mistaken for complete evidence.
-  const body = (text: string) => text.length <= MAX_BODY_CHARS ? text : `${text.slice(0, MAX_BODY_CHARS)}\n【原文超过 ${MAX_BODY_CHARS} 字符，后文未提供】`;
+  // Conditions often occur at the end of an announcement: head+tail truncation keeps opening facts
+  // and closing pricing/availability limits while stating omitted middle text explicitly.
+  const body = (text: string) => truncateBodyHeadTail(text);
   const lines: string[] = [];
   lines.push("<source>");
   lines.push(`名称：${a.source.name}`);
@@ -119,15 +128,48 @@ export function buildMaterial(a: AnalyzeInputArticle): string {
   return lines.join("\n");
 }
 
-async function imagePart(body: Buffer, type: string): Promise<ContentPart | null> {
+function rawInputHash(body: Buffer): string {
+  return `raw:${createHash("sha256").update(body).digest("hex")}`;
+}
+
+function dataUriHash(uri: string): string {
+  return createHash("sha256").update(uri).digest("hex");
+}
+
+async function imagePart(body: Buffer, type: string): Promise<{ part: ContentPart; padded: boolean } | null> {
   if (!/^image\/(jpeg|png|webp)$/.test(type)) return null;
   const { width, height } = await sharp(body).metadata();
   // Vision providers reject either side at 10 pixels or below. Pad thin thumbnails without
   // dropping review evidence, stretching their content or changing the reader's cached image.
+  let padded = false;
   if (width! <= 10 || height! <= 10) {
     body = await sharp(body).extend({ top: 0, left: 0, right: Math.max(0, 11 - width!), bottom: Math.max(0, 11 - height!), background: "#fff" }).toBuffer();
+    padded = true;
   }
-  return { type: "image_url", image_url: { url: `data:${type};base64,${body.toString("base64")}` } };
+  return { part: { type: "image_url", image_url: { url: `data:${type};base64,${body.toString("base64")}` } }, padded };
+}
+
+/**
+ * The article's first image, inlined along with its source URL so later review stages can reuse
+ * the already-decoded bitmap without invoking sharp a second time.
+ */
+export async function firstImageEntry(a: Pick<AnalyzeInputArticle, "media"> & Partial<Pick<AnalyzeInputArticle, "xPost">>): Promise<{ url: string; part: ContentPart } | null> {
+  const image = [...(a.xPost?.media ?? []), ...(a.xPost?.quoted?.media ?? []), ...(a.media ?? [])].find((m: any) => m.kind === "image" && m.url);
+  if (!image) return null;
+  const url = String(image.url).trim();
+  if (!url) return null;
+  try {
+    let { body, type } = await produceImage(url, "thumb");
+    // The display can retain a large vector to save transfer; the model still needs the bitmap
+    // thumbnail it received before that optimization. Compact SVGs keep their existing omission.
+    if (type === "image/svg+xml" && body.length > SVG_PASSTHROUGH_MAX_BYTES) {
+      ({ body, type } = await rasterImage(body, type, "thumb"));
+    }
+    const built = await imagePart(body, type);
+    return built ? { url, part: built.part } : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -136,19 +178,7 @@ async function imagePart(body: Buffer, type: string): Promise<ContentPart | null
  * A post without its own image shows the quoted post's (a reaction to a chart or a launch card).
  */
 export async function firstImagePart(a: Pick<AnalyzeInputArticle, "media"> & Partial<Pick<AnalyzeInputArticle, "xPost">>): Promise<ContentPart | null> {
-  const image = [...(a.xPost?.media ?? []), ...(a.xPost?.quoted?.media ?? []), ...(a.media ?? [])].find((m: any) => m.kind === "image" && m.url);
-  if (!image) return null;
-  try {
-    let { body, type } = await produceImage(String(image.url), "thumb");
-    // The display can retain a large vector to save transfer; the model still needs the bitmap
-    // thumbnail it received before that optimization. Compact SVGs keep their existing omission.
-    if (type === "image/svg+xml" && body.length > SVG_PASSTHROUGH_MAX_BYTES) {
-      ({ body, type } = await rasterImage(body, type, "thumb"));
-    }
-    return await imagePart(body, type);
-  } catch {
-    return null;
-  }
+  return (await firstImageEntry(a))?.part ?? null;
 }
 
 const MAX_REVIEW_IMAGES = 16;
@@ -159,40 +189,133 @@ function decodeDataImage(url: string): { body: Buffer; type: string } | null {
   return { type: m[1]!.toLowerCase(), body: Buffer.from(m[2]!.replace(/\s+/g, ""), "base64") };
 }
 
-/** Loads all displayable article images as bitmap thumbnails for vision compliance review. */
-export async function loadArticleImageParts(urls: readonly string[]): Promise<EditorialLoadedImages> {
-  const unique = [...new Set(urls.filter(Boolean))];
-  if (unique.length > MAX_REVIEW_IMAGES) return { parts: [], unverifiedCount: unique.length };
-  const parts: ContentPart[] = [];
-  let unverifiedCount = 0;
-  await forEachConcurrent(unique, 4, async (url, index) => {
-    if (unverifiedCount) { unverifiedCount++; return; }
+export interface LoadArticleImagesOptions extends EditorialLoadImagesOptions {
+  /** Images already decoded earlier in the same analysis (e.g. the understanding step's first image). */
+  preloaded?: ReadonlyMap<string, ContentPart>;
+}
+
+/**
+ * Loads up to MAX_REVIEW_IMAGES displayable article images as bitmap thumbnails for vision review.
+ * When `knownHashes` is supplied, candidate hashes are checked before calling sharp so cached images
+ * bypass metadata/padding/rasterization work while preserving cached negative verdicts.
+ * Individual fetch/decode failures and overflow images beyond the cap are recorded in `unverifiedUrls`
+ * instead of aborting verified siblings, so callers can verify what loaded and strip only unverified URLs.
+ */
+export async function loadArticleImageParts(urls: readonly string[], opts?: LoadArticleImagesOptions): Promise<EditorialLoadedImages> {
+  const unique = [...new Set(urls.map((u) => u.trim()).filter(Boolean))];
+  const toInspect = unique.slice(0, MAX_REVIEW_IMAGES);
+  const overflow = unique.slice(MAX_REVIEW_IMAGES);
+  const parts: Array<ContentPart | undefined> = new Array(toInspect.length);
+  const preHashes: Array<string | null | undefined> = new Array(toInspect.length);
+  const cachedHashes: Array<string | undefined> = new Array(toInspect.length);
+  const failed: Array<string | undefined> = new Array(toInspect.length);
+
+  type Fetched =
+    | { kind: "preloaded"; part: ContentPart }
+    | { kind: "raster"; body: Buffer; type: string; rawHash: string }
+    | { kind: "bitmap"; body: Buffer; type: string; rawHash: string; dataHash: string };
+  const fetched: Array<Fetched | undefined> = new Array(toInspect.length);
+
+  await forEachConcurrent(toInspect, 4, async (url, index) => {
     try {
-      let body: Buffer;
-      let type: string;
+      const reused = opts?.preloaded?.get(url);
+      if (reused) {
+        fetched[index] = { kind: "preloaded", part: reused };
+        return;
+      }
       if (/^data:image\//i.test(url)) {
         const decoded = decodeDataImage(url);
         if (!decoded) {
-          unverifiedCount += 1;
+          failed[index] = url;
           return;
         }
-        ({ body, type } = await rasterImage(decoded.body, decoded.type, "thumb"));
-      } else {
-        ({ body, type } = await produceImage(url, "thumb"));
-        if (type === "image/svg+xml") {
-          ({ body, type } = await rasterImage(body, type, "thumb"));
-        }
+        fetched[index] = { kind: "raster", body: decoded.body, type: decoded.type, rawHash: rawInputHash(decoded.body) };
+        return;
       }
-      const part = await imagePart(body, type);
-      if (part) {
-        parts[index] = part;
+      const { body, type } = await produceImage(url, "thumb");
+      if (type === "image/svg+xml") {
+        fetched[index] = { kind: "raster", body, type, rawHash: rawInputHash(body) };
+      } else if (/^image\/(jpeg|png|webp)$/.test(type)) {
+        const uri = `data:${type};base64,${body.toString("base64")}`;
+        fetched[index] = { kind: "bitmap", body, type, rawHash: rawInputHash(body), dataHash: dataUriHash(uri) };
       } else {
-        unverifiedCount += 1;
+        failed[index] = url;
       }
-    } catch (error) {
-      if (error instanceof HttpStatusError && (error.status === 404 || error.status === 410)) return;
-      unverifiedCount += 1;
+    } catch {
+      failed[index] = url;
     }
   });
-  return { parts: unverifiedCount ? [] : parts.filter(Boolean), unverifiedCount };
+
+  // Check cache BEFORE invoking sharp so previously reviewed images skip decode, metadata and rasterization.
+  const candidates: string[] = [];
+  if (opts?.knownHashes) {
+    for (const item of fetched) {
+      if (!item || item.kind === "preloaded") continue;
+      if (item.kind === "bitmap") candidates.push(item.dataHash, item.rawHash);
+      else candidates.push(item.rawHash);
+    }
+  }
+  const known = candidates.length > 0 && opts?.knownHashes ? await opts.knownHashes([...new Set(candidates)]) : null;
+
+  const toDecode: number[] = [];
+  for (let i = 0; i < fetched.length; i++) {
+    const item = fetched[i];
+    if (!item) continue;
+    if (item.kind === "preloaded") {
+      parts[i] = item.part;
+      preHashes[i] = null;
+      continue;
+    }
+    if (known) {
+      const hit = item.kind === "bitmap"
+        ? (known.has(item.dataHash) ? item.dataHash : known.has(item.rawHash) ? item.rawHash : null)
+        : (known.has(item.rawHash) ? item.rawHash : null);
+      if (hit) {
+        cachedHashes[i] = hit;
+        continue;
+      }
+    }
+    toDecode.push(i);
+  }
+
+  await forEachConcurrent(toDecode, 4, async (index) => {
+    const item = fetched[index]!;
+    if (item.kind === "preloaded") return;
+    try {
+      let body = item.body;
+      let type = item.type;
+      let transformed = false;
+      if (item.kind === "raster") {
+        ({ body, type } = await rasterImage(body, type, "thumb"));
+        transformed = true;
+      }
+      const built = await imagePart(body, type);
+      if (built) {
+        parts[index] = built.part;
+        preHashes[index] = transformed || built.padded ? item.rawHash : null;
+      } else {
+        failed[index] = toInspect[index];
+      }
+    } catch {
+      failed[index] = toInspect[index];
+    }
+  });
+
+  const outParts: ContentPart[] = [];
+  const outPreHashes: Array<string | null> = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] !== undefined) {
+      outParts.push(parts[i]!);
+      outPreHashes.push(preHashes[i] ?? null);
+    }
+  }
+  const resolvedCachedHashes = cachedHashes.filter((h): h is string => h !== undefined);
+  const unverifiedUrls = [...failed.filter((u): u is string => u !== undefined), ...overflow];
+  return {
+    parts: outParts,
+    ...(resolvedCachedHashes.length ? { cachedHashes: resolvedCachedHashes } : {}),
+    ...(outPreHashes.some((h) => h !== null) ? { preHashes: outPreHashes } : {}),
+    unverifiedCount: unverifiedUrls.length,
+    unverifiedUrls,
+  };
 }

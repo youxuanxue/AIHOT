@@ -8,6 +8,7 @@ import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { analyzeArticle } from "@aihot/backend/editorial/analyze";
+import { selectedContent } from "@aihot/backend/notify/selected-content";
 import { publishArticle } from "@aihot/backend/publication/publish";
 import { textToHtml } from "@aihot/backend/content/sanitize";
 import { stopBoss } from "@aihot/backend/jobs/queue";
@@ -22,6 +23,7 @@ const provider = await stub((_hit, req) => {
   const content = step === "prefilter" ? { label: "UNKNOWN", reason: "No standalone text evidence" }
     : step === "score" ? { attentionScore: req.body.includes("high-score") ? SELECTING_SCORE : 12 }
     : step === "structure" ? { category: "ai-products", tags: [], subjects: [], scope: "single", fact: null }
+    : step === "structure_summarize" ? { category: "ai-products", tags: [], subjects: [], scope: "single", fact: null, titleZh: "实际正文标题", summaryZh: "这是实际正文的中文摘要。" }
     : step === "understand" ? { itemType: "product_update", authorRole: "principal", tags: [], editorialJudgment: "产品更新", titleZh: "实际正文标题", summaryZh: "这是实际正文的中文摘要。" }
     : "title_zh: 实际正文标题\nbody_zh: 这是实际正文的中文摘要。";
   return { choices: [{ message: { content: typeof content === "string" ? content : JSON.stringify(content) } }] };
@@ -54,7 +56,7 @@ test("empty and link-only posts preserve originals without calling either writer
     const start = requests.length;
     await analyzeArticle(id);
     const steps = requests.slice(start);
-    assert.ok(!steps.includes("summarize") && !steps.includes("understand"), `${name}: no writing request`);
+    assert.ok(!steps.includes("summarize") && !steps.includes("structure_summarize") && !steps.includes("understand"), `${name}: no writing request`);
     const [analysis] = await sql`SELECT title_zh,summary_zh,relevance FROM analyses WHERE article_id=${id} ORDER BY id DESC LIMIT 1`;
     assert.equal(analysis!.title_zh, text!.trim() ? text!.replace(/\s+/g, " ").trim() : url);
     assert.equal(analysis!.summary_zh, text!.trim() ? text : "");
@@ -68,6 +70,26 @@ test("empty and link-only posts preserve originals without calling either writer
     assert.equal(detail.summary, text!.trim() ? text : null);
     assert.equal(detail.hasTranslation, false);
     assert.equal(detail.x.media.length, 1);
+  }
+});
+
+test("the group card needs words of its own even when the quoted announcement scores highly", async () => {
+  const quoted = { authorName: "Lab", handle: "lab", url: "https://x.com/lab/status/12345", text: "A new high-score model is available for download." };
+  const link = `${quoted.url}?a=abc&s=20`;
+  for (const [name, text, expected] of [
+    ["link", link, "skipped"],
+    ["links", `${link}\nhttps://example.org/release`, "skipped"],
+    ["unicode-path", "https://zh.wikipedia.org/wiki/人工智能", "skipped"],
+    ["dash", "https://example.org/release—LIVE!", "ready"],
+    ["comment", `${link}，现已开放下载`, "ready"],
+  ] as const) {
+    const { id } = await post(`quote-${name}`, text, source, quoted);
+    await analyzeArticle(id);
+    await sql`UPDATE articles SET grouping_status='complete',grouped_at=now(),selection_adds_value=true WHERE id=${id}`;
+    await publishArticle(id);
+    const [p] = await sql`SELECT selected FROM publications WHERE article_id=${id}`;
+    assert.equal(p!.selected, true, name);
+    assert.equal((await selectedContent(id)).status, expected, name);
   }
 });
 
@@ -113,7 +135,8 @@ test("real text containing links and a fetched X Article keep their normal writi
     if (name === "long-article") await sql`UPDATE articles SET x_article=${sql.json({title:"A model release",text:"A model adds speech support with multilingual benchmarks."})} WHERE id=${id}`;
     const start = requests.length;
     await analyzeArticle(id);
-    assert.ok(requests.slice(start).includes("summarize"), `${name}: real material is still translated`);
+    const steps = requests.slice(start);
+    assert.ok(steps.includes("summarize") || steps.includes("structure_summarize"), `${name}: real material is still translated`);
     await publishArticle(id, released());
     const [p] = await sql`SELECT summary FROM publications WHERE article_id=${id}`;
     assert.equal(p!.summary, "这是实际正文的中文摘要。");

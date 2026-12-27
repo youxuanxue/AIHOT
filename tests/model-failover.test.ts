@@ -11,15 +11,14 @@ import { chatJson } from "@aihot/backend/providers/llm";
 import { BudgetExceededError, failureKind, ModelOutputError, ReceiptUnknownError } from "@aihot/backend/providers/receipts";
 import { autoReleaseUnknownReceipts } from "@aihot/backend/operations/recover";
 import { collectFindings } from "@aihot/backend/operations/alerts";
-import { navCounts } from "@aihot/backend/admin/navigation";
 import { runsOverview } from "@aihot/backend/admin/runs";
 import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
 
 const answer = (value: string) => ({ choices: [{ message: { content: JSON.stringify({ value }) } }] });
 let primaryAnswer: () => unknown = () => answer("primary");
-let backupAnswer: () => unknown = () => answer("backup");
+let backupAnswer: (body: string) => unknown = () => answer("backup");
 const primary = await stub(() => primaryAnswer());
-const backup = await stub(() => backupAnswer());
+const backup = await stub((_, req) => backupAnswer(req.body));
 pointModels(primary.url, ["deepseek-flash", "glm-5.3-flash"]);
 pointModels(backup.url, ["qwen3.8-flash"]);
 const T = tag();
@@ -45,6 +44,25 @@ test("a 503 uses the backup and a retry reuses its saved answer after the primar
   assert.equal(again.receiptId, first.receiptId);
   assert.equal(again.reused, true);
   assert.deepEqual([primary.hits(), backup.hits()], calls);
+});
+
+test("the backup and a retry use the image captured by the original receipt", async () => {
+  const original = [{ type: "image_url" as const, image_url: { url: "data:image/png;base64,YQ==" } }];
+  const user = structuredClone(original);
+  let sent: unknown;
+  primaryAnswer = () => {
+    user[0]!.image_url.url = "data:image/png;base64,Yg==";
+    return new Reply(503, { error: "overloaded" });
+  };
+  backupAnswer = body => {
+    sent = JSON.parse(body).messages.at(-1).content;
+    return answer("backup");
+  };
+  const first = await chatJson({ ...request("image"), user });
+  assert.deepEqual(sent, original);
+  const retry = await chatJson({ ...request("image"), user: original });
+  assert.equal(retry.receiptId, first.receiptId);
+  assert.equal(retry.reused, true);
 });
 
 test("ten consecutive failures within five minutes stop primary calls across steps and a fresh process, then one probe restores it", async () => {
@@ -104,10 +122,9 @@ test("a timed-out primary keeps its unknown receipt after the backup succeeds, a
   await sql`UPDATE receipts SET updated_at = now() - interval '31 minutes' WHERE id = ${original!.id}`;
   assert.equal((await autoReleaseUnknownReceipts()).released, 0);
   assert.equal((await sql`SELECT status FROM receipts WHERE id = ${original!.id}`)[0]!.status, "unknown");
-  // Kept unknown for billing only: not on the admin badge, the runs page's list or the alerts, where
+  // Kept unknown for billing only: not on the runs overview or the alerts, where
   // such primaries would pile up and push out the receipts that do block work.
-  assert.equal((await navCounts()).runs, 0);
-  await getBoss(); // the runs page and the alerts read the job tables
+  await getBoss(); // the runs overview and the alerts read the job tables
   assert.equal((await runsOverview()).receipts.issues.some((receipt) => receipt.id === original!.id), false);
   assert.equal((await collectFindings()).some((finding) => finding.key === "receipts.unknown"), false);
 });
