@@ -88,10 +88,19 @@ export function reviewableLines(markdown: string): Map<number, string> {
   return out;
 }
 
+export interface DeterministicGateOptions {
+  titleMaxChars?: number;
+  allowCommentPrompt?: boolean;
+}
+
+const COMMENT_PROMPT_RE = /(评论区|欢迎留言|你怎么看|聊聊你的|留言告诉我|欢迎讨论)/;
+const AI_CLICHE_TERMS = ["值得注意的是", "总而言之", "综上所述", "赋能", "抓手", "双刃剑"] as const;
+
 /** Deterministic structural and source-link boundaries before spending or trusting model review. */
 export function checkDeterministicDraftGates(
   markdown: string,
   materials: readonly FrozenMaterial[],
+  opts?: DeterministicGateOptions,
 ): { title: string; warnings: string[] } {
   const normalized = markdown.replace(/\r\n/g, "\n").trim();
   if (!normalized) throw new QualityBlockedError(["母稿内容为空"]);
@@ -103,6 +112,13 @@ export function checkDeterministicDraftGates(
   const h1Lines = nonEmpty.filter((l) => /^#\s+\S+/.test(l));
   if (h1Lines.length > 1) {
     throw new QualityBlockedError(["母稿只能包含一个一级标题（# 标题）"]);
+  }
+  const title = nonEmpty[0]!.replace(/^#\s+/, "").trim();
+  if (opts?.titleMaxChars !== undefined && title.length > opts.titleMaxChars) {
+    throw new QualityBlockedError([`标题长度 ${title.length} 字，超过渠道上限 ${opts.titleMaxChars} 字`]);
+  }
+  if (opts?.allowCommentPrompt === false && COMMENT_PROMPT_RE.test(normalized)) {
+    throw new QualityBlockedError(["轻发禁评渠道禁止出现引导评论区互动的话术"]);
   }
   const h2Lines = nonEmpty.filter((l) => /^##\s+\S+/.test(l));
   if (h2Lines.length === 0) {
@@ -135,8 +151,13 @@ export function checkDeterministicDraftGates(
       warnings.push(`章节标题建议使用“问题：解释”结构：${heading}`);
     }
   }
+  for (const cliche of AI_CLICHE_TERMS) {
+    if (normalized.includes(cliche)) {
+      warnings.push(`检测到高频 AI 套话“${cliche}”，建议改为具体动作或直接判断`);
+    }
+  }
   return {
-    title: nonEmpty[0]!.replace(/^#\s+/, "").trim(),
+    title,
     warnings,
   };
 }
@@ -147,8 +168,9 @@ export function evaluateStructuredReview(
   materials: readonly FrozenMaterial[],
   review: AccountReview,
   formatWarnings: readonly string[] = [],
+  gateOptions?: DeterministicGateOptions,
 ): VerifiedMotherDraft {
-  const { title } = checkDeterministicDraftGates(markdown, materials);
+  const { title } = checkDeterministicDraftGates(markdown, materials, gateOptions);
   if (review.blockers.length > 0) {
     throw new QualityBlockedError(review.blockers);
   }
@@ -229,8 +251,9 @@ const REVIEW_SYSTEM_PROMPT = [
 export async function verifyMotherDraft(
   brief: EditorialBrief,
   markdown: string,
+  gateOptions?: DeterministicGateOptions,
 ): Promise<VerifiedMotherDraft> {
-  const { warnings: formatWarnings } = checkDeterministicDraftGates(markdown, brief.materials);
+  const { warnings: formatWarnings } = checkDeterministicDraftGates(markdown, brief.materials, gateOptions);
   const lines = Object.fromEntries(reviewableLines(markdown));
   const route = await modelRoute("editorialReview");
   const subject = `${brief.account.id}:${brief.materials.map((m) => m.id).join(",")}`;
@@ -245,5 +268,5 @@ export async function verifyMotherDraft(
     temperature: 0.1,
     maxTokens: 2500,
   });
-  return evaluateStructuredReview(markdown, brief.materials, res.data, formatWarnings);
+  return evaluateStructuredReview(markdown, brief.materials, res.data, formatWarnings, gateOptions);
 }
