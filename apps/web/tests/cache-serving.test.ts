@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { request as httpRequest } from "node:http";
 import { test, type TestContext } from "node:test";
 import { installModules } from "@aihot/backend/modules";
+import { MODULES } from "@aihot/site/modules";
 import { WEB_MODULES } from "@aihot/site/modules/web";
 import { pollFor } from "../../../tests/poll.ts";
 import { createMergedTestApp, feedItem } from "./web-server.ts";
