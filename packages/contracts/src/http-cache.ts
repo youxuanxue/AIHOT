@@ -1,6 +1,13 @@
 // Pure HTTP origin-cache helpers shared by apps/api and apps/web: Accept-Encoding selection,
 // remaining-TTL rewriting (so origin caching never restarts an edge or browser lifetime), and
 // scope-based invalidation matching.
+import { PUBLIC_API_CATEGORY_KEYS } from "./taxonomy.ts";
+
+/** Web, site API and share images switch to historical lifetimes together. Stories use the longer heat window. */
+export function isHistoricalDetail(timestamp: string | null | undefined, now = Date.now(), minAgeMs = 86_400_000): boolean {
+  const age = now - Date.parse(timestamp ?? "");
+  return Number.isFinite(age) && age >= minAgeMs;
+}
 
 export type PrecompressedEncoding = "br" | "gzip";
 
@@ -130,11 +137,40 @@ export function rewriteCacheControl(lifetime: ParsedCacheLifetime, nowMs: number
   return out;
 }
 
-const LIST_AND_STORY_PATH = /^\/(?:en(?:\.data)?$|_\.data$|(?:en\/)?(?:$|all(?:\/|\.data|$)|hot(?:\/|\.data|$)|story\/|topics(?:\/|\.data|$)|feed|sitemap))/;
+const LIST_AND_STORY_PATH = /^\/(?:en(?:\.data)?$|_\.data$|(?:en\/)?(?:$|all(?:\/|\.data|$)|hot(?:\/|\.data|$)|stories(?:\/|\.data|$)|story\/|topics(?:\/|\.data|$)|feed|sitemap))/;
 const LIST_AND_STORY_API = /^\/api\/(?:v1|site)\/(?:en\/)?(?:items|timeline|pool|hot(?:-topics)?|stories|groups|topics|selected|search[-/]suggestions|stats|agent\/(?:latest|search|hot|stories))(?:\/|$)/;
+const HOT_PATH = /^\/(?:en\/)?hot(?:\/|\.data|$)/;
+const HOT_API = /^\/api\/(?:v1|site)\/(?:en\/)?(?:hot(?:-topics)?|search[-/]suggestions|agent\/hot)(?:\/|$)/;
 const REPORT_PATH = /^\/(?:en\/)?(?:daily|weekly|monthly|feed\/(?:daily|weekly|monthly)|sitemap)(?:\/|\.data|\.xml|$)/;
 const REPORT_API = /^\/api\/(?:v1|site)\/(?:en\/)?(?:dailies|weeklies|monthlies|reports|agent\/(?:daily|weekly|monthly))(?:\/|$)/;
-const STORY_OR_FULL_FEED = /^\/(?:en\/)?(?:story\/|feed\/full|sitemap)|^\/api\/(?:v1|site)\/(?:en\/)?(?:agent\/)?stories(?:\/|$)/;
+const STORY_OR_FULL_FEED = /^\/(?:en\/)?(?:stories(?:\/|\.data|$)|story\/|feed\/full|sitemap)|^\/api\/(?:v1|site)\/(?:en\/)?(?:agent\/)?stories(?:\/|$)/;
+const STORIES_ONLY = /^\/(?:en\/)?(?:stories(?:\/|\.data|$)|story\/|sitemap)|^\/api\/(?:v1|site)\/(?:en\/)?(?:agent\/)?stories(?:\/|$)/;
+const TOPIC_PATH = /^\/(?:en\/)?topics(?:\/|\.data|$)|^\/api\/site\/(?:en\/)?topics(?:\/|$)/;
+
+/** Single source of truth for every static public-cache invalidation scope. */
+export const STATIC_CACHE_SCOPES = [
+  "all",
+  "lists",
+  "story-digest",
+  "hot",
+  "stories",
+  "reports",
+  "leaderboard",
+  "free-tokens",
+  "media-revocations",
+] as const;
+
+/** Single source of truth for every parameterized public-cache invalidation scope prefix. */
+export const PREFIXED_CACHE_SCOPES = [
+  "article:",
+  "content-wide:",
+  "reset:",
+] as const;
+
+export type StaticCacheScope = (typeof STATIC_CACHE_SCOPES)[number];
+export type PrefixedCacheScopePrefix = (typeof PREFIXED_CACHE_SCOPES)[number];
+export type PrefixedCacheScope = `${PrefixedCacheScopePrefix}${string}`;
+export type PublicCacheScope = StaticCacheScope | PrefixedCacheScope;
 
 /**
  * Decides whether a cached response at `pathname` (without query string) must be evicted for `scope`.
@@ -142,9 +178,18 @@ const STORY_OR_FULL_FEED = /^\/(?:en\/)?(?:story\/|feed\/full|sitemap)|^\/api\/(
  */
 export function shouldEvictPath(pathname: string, scope: string): boolean {
   if (!scope || scope === "all") return true;
+  if (scope === "media-revocations") return false;
   const path = canonicalCachePath(pathname);
-  if (scope === "lists") {
+  if (scope === "lists" || scope === "story-digest") {
+    // Feeds contain article and issue text, never the story title or digest.
+    if (scope === "story-digest" && /^\/(?:en\/)?feed(?:\.xml$|\/)/.test(path)) return false;
     return LIST_AND_STORY_PATH.test(path) || LIST_AND_STORY_API.test(path);
+  }
+  if (scope === "hot") {
+    return HOT_PATH.test(path) || HOT_API.test(path);
+  }
+  if (scope === "stories") {
+    return STORIES_ONLY.test(path);
   }
   if (scope.startsWith("article:")) {
     const id = scope.slice("article:".length);
@@ -175,13 +220,15 @@ export function shouldEvictPath(pathname: string, scope: string): boolean {
     return path.includes("free-tokens") || path.startsWith("/sitemap");
   }
   if (scope === "leaderboard") {
-    return path.includes("leaderboard") || path.startsWith("/sitemap");
+    return path.includes("leaderboard") || path.startsWith("/sitemap") || TOPIC_PATH.test(path);
   }
   return true;
 }
 
-const QUERYLESS_FILES = /^\/(?:robots\.txt|manifest\.webmanifest|openapi-v1\.json|openapi\.yaml|llms\.txt|sitemap\.xml|favicon\.ico|icon\.png|apple-icon\.png|aihot-logo\.svg|\.well-known\/(?:security\.txt|ai-plugin\.json|skills\/index\.json)|(?:en\/)?feed\.xml|(?:en\/)?feed\/.*|(?:aihot-skill|sitemaps|contact)\/.*)$/;
-const SITE_QUERYLESS = /^\/(?:meta|contact|stats|changelog|topics|hot|search\/suggestions|items\/(?!availability$)[^/]+(?:\/original)?|stories\/[^/]+(?:\/followups)?|reports\/.+)$/;
+const QUERYLESS_FILES = /^\/(?:robots\.txt|manifest\.webmanifest|openapi-v1\.json|openapi\.yaml|(?:en\/)?llms\.txt|sitemap\.xml|favicon\.ico|icon\.png|apple-icon\.png|aihot-logo\.svg|(?:en\/)?free-tokens\.md|\.well-known\/(?:security\.txt|ai-plugin\.json|skills\/index\.json)|(?:en\/)?feed\.xml|(?:en\/)?feed\/.*|(?:en\/)?leaderboard(?:\/.*)?\.md|(?:aihot-skill|sitemaps|contact)\/.*)$/;
+const RESEARCH_ROUTE = /^\/research(?:\/\d{4}-(?:0[1-9]|1[0-2]))?$/;
+const RESEARCH_EXPORT = /^\/(?:en\/)?research(?:\.md|\/\d{4}-(?:0[1-9]|1[0-2])\.(?:md|csv))$/;
+const SITE_QUERYLESS = /^\/(?:meta|contact|stats|changelog|topics|hot|free-tokens(?:\/ended)?|search\/suggestions|leaderboard(?:\/.+)?|items\/(?!availability$)[^/]+(?:\/original)?|stories\/[^/]+(?:\/followups)?|reports\/.+)$/;
 const HOME_PARAMS = new Set(["channel", "category", "tag", "q"]);
 const POOL_PARAMS = new Set([...HOME_PARAMS, "tab", "page"]);
 const TIMELINE_PARAMS = new Set(["channel", "category", "tag", "limit", "cursor"]);
@@ -199,7 +246,7 @@ function sortedKey(path: string, params: URLSearchParams, allow?: Set<string>, d
 
 /** Keep the wire path. Different spellings need not reach the same router endpoint. */
 export function originCacheKey(path: string, search: string): string | null {
-  if (!search || QUERYLESS_FILES.test(path)) return path;
+  if (!search || QUERYLESS_FILES.test(path) || RESEARCH_EXPORT.test(path)) return path;
   if (!path.startsWith("/api/v1/") && !path.startsWith("/api/site/")) return path + search;
   const params = new URLSearchParams(search);
   if (path === "/api/v1/selected/snapshot" && params.has("page")) return null;
@@ -207,19 +254,80 @@ export function originCacheKey(path: string, search: string): string | null {
     // Let the route handle NULs before dropping any parameters from the cache key.
     for (const [key, value] of params) if (key.includes("\0") || value.includes("\0")) return null;
     const route = path.replace(/^\/api\/site(?:\/en)?\//, "/");
-    if (SITE_QUERYLESS.test(route)) return path;
+    if (SITE_QUERYLESS.test(route) || RESEARCH_ROUTE.test(route)) return path;
     if (route === "/timeline") return sortedKey(path, params, TIMELINE_PARAMS);
     if (route === "/pool") return sortedKey(path, params, POOL_PARAMS);
-    if (/^\/topics\/[^/]+$/.test(route)) return sortedKey(path, params, PAGE_PARAM);
+    if (route === "/stories" || /^\/topics\/[^/]+$/.test(route)) return sortedKey(path, params, PAGE_PARAM);
   }
   if (new Set(params.keys()).size !== params.size) return path + search;
   return sortedKey(path, params);
 }
 
 export function pageCacheKey(path: string, search: string): string {
-  if (!search) return path;
+  if (!search || QUERYLESS_FILES.test(path)) return path;
   const route = path.replace(/\.data$/, "").replace(/^\/en(?=\/|$)/, "") || "/";
-  if (/^\/(?:hot|about|changelog|privacy|terms|more|starred|feedback|(?:items|story)\/.+|(?:daily|weekly|monthly|topics)(?:\/.*)?)$/.test(route)) return path;
+  if (RESEARCH_ROUTE.test(route)) return path;
+  if (/^\/(?:hot|about|changelog|privacy|terms|more|starred|feedback|(?:items|story)\/.+|(?:daily|weekly|monthly|topics|stories|leaderboard|free-tokens|prompts)(?:\/.*)?)$/.test(route)) return path;
   const allow = route === "/" || route === "/_" ? HOME_PARAMS : route === "/all" ? POOL_PARAMS : undefined;
   return sortedKey(path, new URLSearchParams(search), allow, true);
+}
+
+const FAIL_OPEN_READ_PATH = /^\/(?:en\/)?leaderboard(?:\/|\.data|$)/;
+
+/**
+ * Public read-only snapshot pages backed by immutable disk bundles and periodic materialized indexes.
+ * They stay cached in SSR memory while PG LISTEN is paused or the SSE stream drops, and refresh via
+ * disk snapshot version broadcasts (`event: snapshot`) on switch or reconnect; all other routes stay
+ * strictly fail-closed.
+ */
+export function isFailOpenReadPath(pathname: string): boolean {
+  return FAIL_OPEN_READ_PATH.test(canonicalCachePath(pathname));
+}
+
+export type L0SnapshotKind = "page" | "md" | "rss" | "sitemap" | "v1";
+
+/** Canonical queryless public route eligible for L0 pre-compressed disk snapshots. */
+export interface L0SnapshotRoute {
+  /** Exact canonical queryless pathname (e.g. "/", "/free-tokens.md", "/api/v1/items"). */
+  path: string;
+  /** Fixed relative path under `<AIHOT_DATA_DIR>/snapshots/slot-<port>/` (never derived from untrusted `$uri`). */
+  file: string;
+  kind: L0SnapshotKind;
+}
+
+/** Core engine canonical routes materialized into L0 disk snapshots (module routes append via ServerModule.l0Routes). */
+export function engineL0Routes(hasEnglish: boolean): L0SnapshotRoute[] {
+  const rss = (prefix: "" | "/en", slugPrefix: "" | "en-"): L0SnapshotRoute[] => [
+    { path: `${prefix}/feed.xml`, file: `xml/${slugPrefix}feed.xml`, kind: "rss" },
+    { path: `${prefix}/feed/full.xml`, file: `xml/${slugPrefix}feed-full.xml`, kind: "rss" },
+    { path: `${prefix}/feed/all.xml`, file: `xml/${slugPrefix}feed-all.xml`, kind: "rss" },
+    { path: `${prefix}/feed/daily.xml`, file: `xml/${slugPrefix}feed-daily.xml`, kind: "rss" },
+    { path: `${prefix}/feed/weekly.xml`, file: `xml/${slugPrefix}feed-weekly.xml`, kind: "rss" },
+    { path: `${prefix}/feed/monthly.xml`, file: `xml/${slugPrefix}feed-monthly.xml`, kind: "rss" },
+    ...PUBLIC_API_CATEGORY_KEYS.flatMap((cat): L0SnapshotRoute[] => [
+      { path: `${prefix}/feed/category/${cat}.xml`, file: `xml/${slugPrefix}feed-cat-${cat}.xml`, kind: "rss" },
+      { path: `${prefix}/feed/full/category/${cat}.xml`, file: `xml/${slugPrefix}feed-full-cat-${cat}.xml`, kind: "rss" },
+    ]),
+  ];
+  const routes: L0SnapshotRoute[] = [
+    { path: "/", file: "pages/index.html", kind: "page" },
+    { path: "/hot", file: "pages/hot.html", kind: "page" },
+    { path: "/all", file: "pages/all.html", kind: "page" },
+    { path: "/daily", file: "pages/daily.html", kind: "page" },
+    ...rss("", ""),
+    { path: "/sitemap.xml", file: "xml/sitemap.xml", kind: "sitemap" },
+    { path: "/api/v1/items", file: "v1/items.json", kind: "v1" },
+    { path: "/api/v1/hot-topics", file: "v1/hot-topics.json", kind: "v1" },
+    { path: "/api/v1/dailies", file: "v1/dailies.json", kind: "v1" },
+  ];
+  if (hasEnglish) {
+    routes.push(
+      { path: "/en", file: "pages/en.html", kind: "page" },
+      { path: "/en/hot", file: "pages/en-hot.html", kind: "page" },
+      { path: "/en/all", file: "pages/en-all.html", kind: "page" },
+      { path: "/en/daily", file: "pages/en-daily.html", kind: "page" },
+      ...rss("/en", "en-"),
+    );
+  }
+  return routes;
 }

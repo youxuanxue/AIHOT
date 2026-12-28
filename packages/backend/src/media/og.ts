@@ -1,7 +1,7 @@
 // 1200×630 share images. satori lays out text with Noto Sans SC (assets/og-fonts) and emits glyphs
 // as paths, so rasterising with sharp needs no system fonts. Output is cached on disk by content.
 import { readdirSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import satori from "satori";
@@ -10,7 +10,7 @@ import { config, REPO_ROOT } from "../config.ts";
 import { needsEnglish } from "@aihot/contracts/english";
 import { SITE } from "@aihot/site";
 
-export const OG_TEMPLATE_VERSION = "og-2026-09-29.1";
+export const OG_TEMPLATE_VERSION = "og-2026-12-28.1";
 /**
  * How English cards and posters are set (englishText here and in poster.ts): changed with them, so English images
  * already drawn and cached are drawn again. Only English keys carry it; Chinese ones stay as they were.
@@ -272,40 +272,80 @@ async function tree(card: OgCard): Promise<Node> {
   );
 }
 
-/**
- * Palette PNG at full quality with dithering: the flat card and its soft glow look the same as a
- * truecolour PNG at about half the bytes (117 → 62 KB for a typical article card). Share crawlers
- * keep getting PNG.
- */
-const OG_PNG = { compressionLevel: 9, palette: true, quality: 100, dither: 1, effort: 6 } as const;
+// A near-lossless palette keeps text edges sharp without dithering noise in the gradients.
+// Leave the separate, taller phone poster (including its QR code) at its original settings.
+const OG_PNG = { compressionLevel: 9, palette: true, quality: 98, dither: 0, effort: 6 } as const;
+const POSTER_PNG = { ...OG_PNG, quality: 100, dither: 1 } as const;
 
 const inflight = new Map<string, Promise<Buffer>>();
 
+/** Two-level hash bucket relative path inside ogcache (`<2-hex>/<name>.png`) so directory entries stay shallow. */
+export function ogCacheRelPath(name: string): string {
+  const hex = name.startsWith("poster-") ? name.slice(7) : name;
+  const bucket = /^[0-9a-f]{2}/i.test(hex)
+    ? hex.slice(0, 2).toLowerCase()
+    : createHash("sha256").update(name).digest("hex").slice(0, 2);
+  return `${bucket}/${name}.png`;
+}
+
 /**
- * PNG bytes of a share image, from the disk cache (`name`.png) when it was rendered before. Concurrent
- * requests share one render; the file is written aside and moved into place, never read half-written.
+ * PNG bytes of a share image, from the disk cache (`<2-hex>/<name>.png`, falling back to legacy flat `<name>.png`)
+ * when it was rendered before. Concurrent requests share one render; the file is written aside and moved into place.
  */
 export function renderPng(name: string, size: { width: number; height: number }, tree: () => Promise<Node>): Promise<Buffer> {
   let job = inflight.get(name);
   if (!job) {
-    job = render(path.join(CACHE_DIR, `${name}.png`), size, tree).finally(() => inflight.delete(name));
+    job = render(name, size, tree).finally(() => inflight.delete(name));
     inflight.set(name, job);
   }
   return job;
 }
 
-async function render(file: string, size: { width: number; height: number }, tree: () => Promise<Node>): Promise<Buffer> {
+/** Returns the cached PNG location (sharded or legacy flat) without reading bytes, or null if not yet on disk. */
+export async function findOgFile(name: string): Promise<{ file: string; relPath: string } | null> {
+  const relPath = ogCacheRelPath(name);
+  const sharded = path.join(CACHE_DIR, relPath);
+  if (await stat(sharded, { throwIfNoEntry: false })) return { file: sharded, relPath };
+  const legacyRel = `${name}.png`;
+  const legacy = path.join(CACHE_DIR, legacyRel);
+  if (await stat(legacy, { throwIfNoEntry: false })) return { file: legacy, relPath: legacyRel };
+  return null;
+}
+
+/** Ensures the PNG exists on disk and returns its path/relPath without reading cached bytes into V8 heap. */
+export async function ensurePngFile(
+  name: string,
+  size: { width: number; height: number },
+  tree: () => Promise<Node>,
+): Promise<{ file: string; relPath: string }> {
+  const cached = await findOgFile(name);
+  if (cached) return cached;
+  await renderPng(name, size, tree);
+  const resolved = await findOgFile(name);
+  if (resolved) return resolved;
+  const relPath = ogCacheRelPath(name);
+  return { file: path.join(CACHE_DIR, relPath), relPath };
+}
+
+async function render(name: string, size: { width: number; height: number }, tree: () => Promise<Node>): Promise<Buffer> {
+  const sharded = path.join(CACHE_DIR, ogCacheRelPath(name));
   try {
-    return await readFile(file);
-  } catch {
-    // not cached yet
+    return await readFile(sharded);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      try {
+        return await readFile(path.join(CACHE_DIR, `${name}.png`));
+      } catch {
+        // not in legacy flat cache either
+      }
+    }
   }
   const svg = await satori(await tree() as never, { ...size, fonts: await fonts() });
-  const png = await sharp(Buffer.from(svg)).png(OG_PNG).toBuffer();
-  await mkdir(CACHE_DIR, { recursive: true });
-  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  const png = await sharp(Buffer.from(svg)).png(name.startsWith("poster-") ? POSTER_PNG : OG_PNG).toBuffer();
+  await mkdir(path.dirname(sharded), { recursive: true });
+  const tmp = `${sharded}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(tmp, png);
-  await rename(tmp, file);
+  await rename(tmp, sharded);
   return png;
 }
 
@@ -320,4 +360,11 @@ export function ogEtag(card: OgCard): string {
 export async function renderOg(card: OgCard): Promise<{ png: Buffer; etag: string }> {
   const etag = ogEtag(card);
   return { png: await renderPng(etag, { width: WIDTH, height: HEIGHT }, () => tree(card)), etag };
+}
+
+/** Ensures the card PNG exists on disk for zero-copy serving without loading bytes into RAM when already cached. */
+export async function ensureOgFile(card: OgCard): Promise<{ file: string; relPath: string; etag: string }> {
+  const etag = ogEtag(card);
+  const loc = await ensurePngFile(etag, { width: WIDTH, height: HEIGHT }, () => tree(card));
+  return { ...loc, etag };
 }

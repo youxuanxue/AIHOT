@@ -5,14 +5,17 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { WorkOptions } from "pg-boss";
 import type { z } from "zod";
+import type { Text } from "@aihot/contracts/i18n";
 import type { MentionTarget } from "@aihot/contracts/mentions";
 import type { Brand } from "@aihot/contracts/site";
 import type { Db } from "./db.ts";
+import { engineL0Routes, type L0SnapshotRoute, type PublicCacheScope } from "@aihot/contracts/http-cache";
 import { notifyPublicCache } from "./lib/cache-notify.ts";
 import type { EditorialPolicy } from "./editorial/policy.ts";
 import type { QueueOptions } from "./jobs/queue.ts";
 import type { Finding, FollowUp } from "./lib/alerts.ts";
 import type { WantedText } from "./publication/english.ts";
+import type { TopicHistory, TopicHistoryCard, TopicActivity } from "@aihot/contracts/site";
 import type { Topic, TopicMember } from "./publication/topics.ts";
 
 /** A cron schedule (Asia/Shanghai), recorded in job_runs like the engine's (apps/worker/src/schedules.ts). */
@@ -21,8 +24,17 @@ export interface Scheduled {
   cron: string;
   run: () => Promise<unknown>;
   missed?: "skip" | "once";
-  /** Read when the worker starts, after the modules are installed: false removes the schedule and its execution queue; run history remains. */
+  /** Read when the worker starts, after the modules are installed: false removes the schedule; run history remains. */
   when?: () => boolean;
+  /**
+   * High-frequency schedules can omit idle `job_runs` rows between periodic heartbeats (ms).
+   * Runs that throw, report work (`hasWork`), report an anomaly (`isAnomaly`), or recover always persist.
+   */
+  quietHeartbeatMs?: number;
+  /** True when a successful run produced real work that should be logged immediately to `job_runs`. */
+  hasWork?: (result: unknown) => boolean;
+  /** True when a successful run observed an anomaly (e.g. probe failures); persists each anomalous tick and its recovery. */
+  isAnomaly?: (result: unknown) => boolean;
 }
 
 /** A model step (editorial/models.ts); its default model comes from site/models.ts, else `default`. */
@@ -73,11 +85,15 @@ export interface LlmsLines {
   /** What the topics section's opening sentence goes on to say about the topic pages, a clause each after "；". */
   topics?: string[];
   /** Sentences after the access section's opening one. */
-  access?: string[];
+  access?: Text[];
   /** Its clients built on the Agent guide, by name: the guide's line says Agents without them read it, and that they read it too. */
   guideClients?: string[];
   /** Ways in of its own beside MCP, RSS and the API, a line each after the guide's. */
   ways?: string[];
+  /** Registered canonical paths currently returning 404 on Chinese (e.g. below minimum live item thresholds), omitted from /llms.txt. */
+  inactiveZhPaths?: string[];
+  /** Registered canonical paths currently returning 404 on English (e.g. below minimum live item thresholds), omitted from /en/llms.txt. */
+  inactiveEnPaths?: string[];
 }
 
 /**
@@ -119,11 +135,24 @@ export interface EngineHooks {
    * An article's public content changed; a former event is included when its membership moved.
    * `reduced`: something public is now shown less, as publication judged it (`PublishResult`).
    */
-  articleChanged: (change: { id: string; kind: "detail" | "body" | "content"; reduced?: boolean; reason: string; previousStoryIds?: number[] }, tx: Db) => Promise<void>;
+  articleChanged: (change: { id: string; kind: "detail" | "body" | "content"; reduced?: boolean; materialRevision?: true; reason: string; previousStoryIds?: number[]; previousTopicSlugs?: string[]; extraMediaUrls?: string[] }, tx: Db) => Promise<void>;
   /** A source's articles were published again after changing its public metadata or permissions. */
   sourceRepublished: (change: { sourceId: string }) => Promise<void>;
+  /**
+   * Upstream media newly revoked at origin (media_revocations rows inserted, not just extended): their signed
+   * /api/img-proxy copies must leave the edge. Committed with the revocation, so a retried job never loses one.
+   */
+  mediaRevoked: (change: { urls: string[] }, tx: Db) => Promise<void>;
+  /** A source left `editorial` participation mode inside the admin edit transaction (before async republish finishes). */
+  sourceLeftEditorial: (change: { sourceId: string }, tx: Db) => Promise<void>;
   /** A report was published, or what one shows changed. */
   reportsChanged: (change: { reason: string }, tx: Db) => Promise<void>;
+  /** One or more stories changed outside an article publication (digest updated/cleared, or stories merged). */
+  storyChanged: (change: { publicIds: string[]; reason: string; digestOnly?: true }, tx: Db) => Promise<void>;
+  /** A module's public data changed and its cached surfaces need invalidation. */
+  moduleChanged: (change: { module: string; target?: string; urls?: string[]; prefixes?: string[]; reason: string; secondPass?: boolean }, tx: Db) => Promise<void>;
+  /** The English worker stored one or more newly translated texts in english_copy. */
+  englishStored: (change: { stored: number }) => Promise<void>;
   /** The api answered a request. Never awaited and must not throw. */
   requestAnswered: (req: FastifyRequest, reply: FastifyReply, path: string) => void;
   /**
@@ -136,7 +165,7 @@ export interface EngineHooks {
 }
 
 export interface ServerErrorEvent {
-  source: "api" | "media" | "worker";
+  source: "api" | "media" | "worker" | "web";
   phase: "request" | "job";
   msg: string;
   error: unknown;
@@ -150,13 +179,46 @@ export interface ServerErrorEvent {
   ua?: string;
 }
 
+/** Lightweight article summary available before remote body extraction runs (sources/uses.ts, jobs/content.ts). */
+export interface SourceBodyCheck {
+  title: string;
+  excerpt: string | null;
+  bodyText: string | null;
+  url: string;
+}
+
 /** A use of sources a module declares (ServerModule.sourceUses). */
 export interface SourceUse {
   /** Its name in the admin's source list. */
   label: string;
   /** The longest it lets its sources wait between reads, in minutes; a faster pace of their own stays. */
   minutes?: number;
+  /**
+   * Whether hot_signal X accounts serving this use need unfiltered, real-time reads (`min_faves:0`,
+   * no maturity delay) rather than keeping hot_signal's engagement-filtered delayed shards.
+   * Omit or false: T2 hot_signal X accounts keep filtered 120m shards while T1/T1_5 official accounts stay unfiltered.
+   */
+  unfilteredX?: boolean;
+  /**
+   * When a non-editorial source only extracts full bodies for this use, decide from what the listing
+   * already gave whether fetching the article page or X Article is worth the cost. Omit to read every post whole.
+   */
+  needsBody?: (post: SourceBodyCheck) => boolean;
+  /** Optional source config keys owned by this module (validated in `sources/config-keys.ts` across all source kinds). */
+  configKeys?: Record<string, (value: unknown) => boolean>;
 }
+
+/** Input for a module's deterministic pre-model feedback guard (operations/feedback.ts). */
+export interface FeedbackCheck {
+  content: string;
+  hasScreenshot: boolean;
+  pagePath: string | null;
+}
+
+/** Decision from a module's deterministic feedback guard: protect from auto-drop, auto-settle as spam, or defer to the model. */
+export type FeedbackGuardVerdict =
+  | { action: "keep" }
+  | { action: "spam"; reason: string };
 
 /** What a topic page asks a module's part of it (publication/topics.ts loadTopicPage). */
 export interface TopicPageAsk {
@@ -182,6 +244,14 @@ export interface Previewer {
   actor: string;
 }
 
+/**
+ * Retention and storage class of each PostgreSQL table owned by the engine or a module:
+ * - `"bounded"`: pruned or payload-compacted automatically by daily retention (`operations/retention.ts` or module `retention`).
+ * - `"core"`: bounded core business truth, configuration, or primary entity ledger.
+ * - `"pending_removal"`: write-stopped legacy table awaiting blue/green drop in a follow-up migration.
+ */
+export type TableRetentionClass = "bounded" | "core" | "pending_removal";
+
 export interface ServerModule {
   /** Its folder under modules/. */
   name: string;
@@ -195,6 +265,8 @@ export interface ServerModule {
   independentSelectedEchoes?: Readonly<Record<string, string>>;
   /** Its HTTP routes, and hooks on the app such as what to flush when it closes, registered before the engine's v1 fallbacks (apps/api/src/app.ts). */
   http?: (app: FastifyInstance) => void;
+  /** Worker startup hook (runs after queues, schedules and heartbeat are live). */
+  start?: () => Promise<void>;
   /** Flushes any in-memory buffers on non-HTTP process shutdown (worker, media). */
   stop?: () => Promise<void>;
   agent?: {
@@ -202,7 +274,7 @@ export interface ServerModule {
     /** Questions answered by a web page's Markdown representation, without an MCP tool. */
     pages?: Array<{ ask: string; where: string }>;
     /** The guide's "请求" list (how to ask), after the engine's first entry. */
-    requests?: string[];
+    requests?: Text[];
   };
   llms?: () => Promise<LlmsLines> | LlmsLines;
   sitemap?: {
@@ -214,10 +286,14 @@ export interface ServerModule {
   providers?: Record<string, { name: string; where: string; stops: string }>;
   /** Cron schedules (the worker). */
   schedules?: Scheduled[];
-  /** What is wrong now, for the owner's alerts (operations/alerts.ts), after the engine's problems. */
-  alerts?: (now: number) => Promise<Finding[]>;
+  /** What is wrong now, for the owner's alerts (operations/alerts.ts), after the engine's problems. `open`: the keys still open. */
+  alerts?: (now: number, open?: ReadonlySet<string>) => Promise<Finding[]>;
   /** Its share of the daily retention run (operations/retention.ts): what it deleted or aggregated. */
   retention?: (now: Date) => Promise<Record<string, unknown>>;
+  /** PostgreSQL tables owned by this module, classified for retention governance (tests/architecture.test.ts). */
+  tables?: Readonly<Record<string, TableRetentionClass>>;
+  /** Write-stopped legacy columns (`table.column`) awaiting blue/green drop after offloading to disk. */
+  pendingRemovalColumns?: readonly string[];
   on?: Partial<EngineHooks>;
   /**
    * The Chinese its English answers show, for the worker to translate (editorial/english.ts; publication/english.ts
@@ -226,6 +302,18 @@ export interface ServerModule {
   english?: () => Promise<WantedText[]>;
   /** Topic pages (publication/topics.ts). */
   topics?: {
+    /** Dated public histories are independent of selected report counts. */
+    history?: {
+      cards: ReadonlyMap<string, TopicHistoryCard>;
+      /** Current end of the timeline, in one read for the whole directory. */
+      latest?: (now: Date) => Promise<ReadonlyMap<string, TopicHistoryCard["last"]>>;
+      /** Topic pages that explicitly cite an article even when it is outside their feed. */
+      references: ReadonlyMap<string, string[]>;
+      additional?: (row: { title: string; url: string; timeline_at: Date }) => string[];
+      revisions?: (now: Date) => Promise<ReadonlyMap<string, string>>;
+      read: (topic: Topic, now: Date) => Promise<TopicHistory | undefined>;
+      activity: (topic: Topic, now: Date) => Promise<TopicActivity>;
+    };
     /**
      * Its part of a topic page, under its name in TopicPage.modules; its web module draws it. The page names
      * reports only as they are now, so withdrawals and corrections apply although the index is a minute old.
@@ -258,8 +346,8 @@ export interface ServerModule {
    * articles of the sources that name one itself, so nothing is collected twice.
    */
   sourceUses?: Record<string, SourceUse>;
-  /** Lines of the Monday source-health report (operations/reports.ts), after the source counts. */
-  sourceHealth?: (now: number) => Promise<string[]>;
+  /** Its lines of the Monday message (operations/reports.ts): what changed this week, none when nothing did. */
+  weekly?: (now: number) => Promise<string[]>;
   /** Its pages that names in the site's own text link to, such as a model's page by the model's name (publication/mentions.ts). */
   mentions?: () => Promise<MentionTarget[]>;
   /** Job queues of its own (jobs/queue.ts). */
@@ -275,8 +363,16 @@ export interface ServerModule {
    * of the internal chat, and only their screenshots go to Feishu. It wakes whoever handles them (`alerts`).
    */
   feedbackPages?: readonly string[];
+  /**
+   * Deterministic pre-model guard for reports from its `feedbackPages` (operations/feedback.ts):
+   * `"keep"` protects valid reports from model auto-drops (skipping the model call), `"spam"` settles
+   * unambiguous spam with the given audit reason at zero model cost, and `null` defers to the noise model.
+   */
+  feedbackGuard?: (fb: FeedbackCheck) => FeedbackGuardVerdict | null;
   /** Publication suitability review before analysis, translation or event digests are stored (editorial/analyze.ts, editorial/translate.ts, events/digest.ts). */
   editorial?: EditorialPolicy;
+  /** Canonical queryless public routes eligible for L0 pre-compressed disk snapshots. */
+  l0Routes?: readonly L0SnapshotRoute[];
 }
 
 export function editorialPolicy(): EditorialPolicy {
@@ -310,14 +406,30 @@ export function installModules(modules: readonly ServerModule[]): void {
   assertUniqueKeys("model step", modules.flatMap((m) => Object.keys(m.models ?? {}).map((k) => [k, m.name] as const)));
   assertUniqueKeys("provider", modules.flatMap((m) => Object.keys(m.providers ?? {}).map((k) => [k, m.name] as const)));
   assertUniqueKeys("source use", modules.flatMap((m) => Object.keys(m.sourceUses ?? {}).map((k) => [k, m.name] as const)));
+  assertUniqueKeys("source config key", modules.flatMap((m) => Object.values(m.sourceUses ?? {}).flatMap((u) => Object.keys(u.configKeys ?? {}).map((k) => [k, m.name] as const))));
   assertUniqueKeys("source kind", modules.flatMap((m) => Object.keys(m.sourceKinds ?? {}).map((k) => [k, m.name] as const)));
   assertUniqueKeys("schedule", modules.flatMap((m) => (m.schedules ?? []).map((s) => [s.name, m.name] as const)));
   assertUniqueKeys("queue", modules.flatMap((m) => (m.queues ?? []).map((q) => [q.name, m.name] as const)));
+  assertUniqueKeys("table", modules.flatMap((m) => Object.keys(m.tables ?? {}).map((k) => [k, m.name] as const)));
   installed = modules;
 }
 
 export function serverModules(): readonly ServerModule[] {
   return installed;
+}
+
+/** Canonical L0 snapshot routes: engine defaults plus every installed module's declarations. */
+export function allL0Routes(hasEnglish: boolean): L0SnapshotRoute[] {
+  const out = [...engineL0Routes(hasEnglish)];
+  const seen = new Set(out.map((r) => r.path));
+  for (const m of installed) {
+    for (const r of m.l0Routes ?? []) {
+      if (seen.has(r.path)) continue;
+      seen.add(r.path);
+      out.push(r);
+    }
+  }
+  return out;
 }
 
 /** The first installed module's reminder for the person behind a JSON request. */
@@ -340,6 +452,17 @@ export function notifyServerError(event: ServerErrorEvent): void {
   }
 }
 
+export async function startModules(): Promise<void> {
+  for (const m of installed) {
+    if (!m.start) continue;
+    try {
+      await m.start();
+    } catch (error) {
+      notifyServerError({ source: "worker", phase: "job", msg: `module ${m.name} start failed`, error, job: `${m.name}.start` });
+    }
+  }
+}
+
 export async function stopModules(): Promise<void> {
   for (const m of installed) {
     await m.stop?.().catch(() => {});
@@ -350,13 +473,16 @@ export async function stopModules(): Promise<void> {
 export async function emit<K extends Exclude<keyof EngineHooks, "requestAnswered" | "exitServed" | "serverError">>(hook: K, ...args: Parameters<EngineHooks[K]>): Promise<void> {
   if (hook === "articleChanged") {
     const [change, tx] = args as Parameters<EngineHooks["articleChanged"]>;
-    const scope = change.reduced ? "all" : change.kind === "content" ? `content-wide:${change.id}` : `article:${change.id}`;
+    const scope: PublicCacheScope = change.reduced ? "all" : change.kind === "content" ? `content-wide:${change.id}` : `article:${change.id}`;
     await notifyPublicCache(scope, tx);
   } else if (hook === "sourceRepublished") {
     await notifyPublicCache("all");
   } else if (hook === "reportsChanged") {
     const [, tx] = args as Parameters<EngineHooks["reportsChanged"]>;
     await notifyPublicCache("reports", tx);
+  } else if (hook === "storyChanged") {
+    const [change, tx] = args as Parameters<EngineHooks["storyChanged"]>;
+    await notifyPublicCache(change.digestOnly ? "story-digest" : "lists", tx);
   }
   for (const m of installed) {
     const handler = m.on?.[hook] as ((...a: Parameters<EngineHooks[K]>) => Promise<void>) | undefined;

@@ -68,7 +68,7 @@ async function storyFor(id: string, role: "report" | "mention" = "report"): Prom
 const released = () => ({ releasedAt: new Date(Date.now() - 60_000) });
 async function get(url: string, headers: Record<string, string> = {}) {
   const res = await app.inject({ method: "GET", url, headers });
-  return { status: res.statusCode, body: res.body, etag: res.headers.etag as string | undefined };
+  return { status: res.statusCode, body: res.body, etag: res.headers.etag as string | undefined, link: String(res.headers.link) };
 }
 
 // Failure modes: a revoked score falls back to the erroneous model score, zero is treated as
@@ -158,8 +158,17 @@ test("site reading sends one language while exports retain both, including after
   await sql`UPDATE articles SET language = 'en', body_html = '<h2>Original heading</h2><p>Original full body</p>' WHERE id = ${id}`;
   await sql`INSERT INTO translations (article_id, revision, body_html, body_text, origin) VALUES (${id}, 1, '<h2>译文标题</h2><p>中文完整正文</p>', '中文完整正文', 'source')`;
   await publishArticle(id, released());
-  const normal = JSON.parse((await get(`/api/site/items/${id}`)).body);
-  const original = JSON.parse((await get(`/api/site/items/${id}/original`)).body);
+  const path = `/api/site/items/${id}`;
+  const translated = await app.inject({ url: path });
+  const source = await app.inject({ url: `${path}/original` });
+  const normal = translated.json();
+  const original = source.json();
+  assert.equal(source.headers["cache-control"], translated.headers["cache-control"]);
+  assert.match(String(translated.headers.etag), /^W\/"item-[a-f0-9]+"/);
+  assert.match(String(source.headers.etag), /^W\/"item-original-[a-f0-9]+"/);
+  const headers = { "if-none-match": String(source.headers.etag) };
+  assert.equal((await get(path, headers)).status, 200);
+  assert.equal((await get(`${path}/original`, headers)).status, 304);
   assert.equal(normal.bodyLanguage, 'zh');
   assert.equal(normal.hasTranslation, true);
   assert.equal(normal.body.original, null);
@@ -172,7 +181,15 @@ test("site reading sends one language while exports retain both, including after
   const md = (await get(`/items/${id}/markdown`)).body;
   assert.ok(md.includes('Original full body') && md.includes('中文完整正文'));
   await setVisibility(id, { visibility: 'withdrawn', reason: 'test', version: 0 }, 'test');
-  assert.equal((await get(`/api/site/items/${id}/original`)).status, 404);
+  const goneOrig = await get(`/api/site/items/${id}/original`);
+  assert.equal(goneOrig.status, 410);
+  assert.equal(JSON.parse(goneOrig.body).error, 'gone');
+  assert.equal(JSON.parse(goneOrig.body).code, 'withdrawn');
+  const goneItem = await get(`/api/site/items/${id}`);
+  assert.equal(goneItem.status, 410);
+  assert.equal(JSON.parse(goneItem.body).error, 'gone');
+  assert.equal(JSON.parse(goneItem.body).code, 'withdrawn');
+  assert.equal((await get(`/api/site/items/nonexistent-${T}`)).status, 404, 'missing item stays 404');
 });
 
 test("revoking a source's licence takes its articles off every exit", async () => {
@@ -192,7 +209,9 @@ test("revoking a source's licence takes its articles off every exit", async () =
 
   const result = await republishSource(SOURCE); // what the queued job runs
   assert.ok(result.reduced >= 1);
-  assert.equal((await get(`/api/site/items/${id}`)).status, 404);
+  const isolatedRes = await get(`/api/site/items/${id}`);
+  assert.equal(isolatedRes.status, 410);
+  assert.equal(JSON.parse(isolatedRes.body).code, "withdrawn");
   assert.equal((await get(`/items/${id}/markdown`)).status, 404);
   assert.equal((await get(`/api/site/stories/${story}`)).status, 404, "the story drops an isolated source's last report");
   assert.equal((await get(`/api/v1/stories/${story}`)).status, 404);
@@ -542,13 +561,17 @@ test("minimal sync projection preserves snapshot fields, pagination bindings and
   assert.deepEqual(minimal.items, full.items.map(project));
   assert.ok(minimal.items.some((i: any) => i.id === id));
   for (const fields of ['default', 'minimal']) {
-    const first = JSON.parse((await get(`/api/v1/selected/snapshot?limit=1${fields === 'minimal' ? '&fields=minimal' : ''}`)).body);
+    const start = await get(`/api/v1/selected/snapshot?limit=1${fields === 'minimal' ? '&fields=minimal' : ''}`);
+    const first = JSON.parse(start.body);
+    assert.ok(start.link.includes(`</api/v1/selected/snapshot?limit=1&page=${encodeURIComponent(first.nextPage)}>; rel="next"`));
+    assert.ok(!start.link.includes("/selected/changes"));
     assert.ok(first.nextPage);
     const response = await get(`/api/v1/selected/snapshot?limit=1000&page=${encodeURIComponent(first.nextPage)}`);
     assert.equal(response.status, 200, 'continuations inherit the projection from the page token');
     const next = JSON.parse(response.body);
     assert.equal(next.fields, fields);
     assert.equal(next.cursor, first.cursor);
+    assert.ok(response.link.includes(`</api/v1/selected/changes?cursor=${encodeURIComponent(first.cursor)}>; rel="related"`));
     assert.equal(next.asOf, first.asOf);
     assert.equal(next.hasMore, false);
     assert.deepEqual([...first.items, ...next.items], fields === 'minimal' ? minimal.items : full.items);
@@ -568,6 +591,8 @@ test("minimal sync projection preserves snapshot fields, pagination bindings and
   assert.deepEqual(minimalChanges.changes, fullChanges.changes.map((c: any) => c.op === 'upsert' ? { ...c, item: project(c.item) } : c));
   assert.equal(minimalChanges.changes.find((c: any) => c.item?.id === id)?.item.title, 'Updated sync title');
   await setVisibility(id, { visibility: 'withdrawn', reason: 'sync test', version: 0 }, 'test');
+  const more = await get(`/api/v1/selected/changes?limit=1&cursor=${encodeURIComponent(minimal.cursor)}`);
+  assert.ok(more.link.includes(`</api/v1/selected/changes?limit=1&cursor=${encodeURIComponent(JSON.parse(more.body).cursor)}>; rel="next"`));
   const removed = await getChanges(minimalChanges.cursor);
   assert.ok(removed.changes.some((c: any) => c.op === 'remove' && c.id === id));
 });
@@ -816,9 +841,30 @@ test("an analysis marked withdrawn publishes directly as withdrawn unless an adm
             VALUES (${articleId}, 1, 'model', 'block', '', '', null, false, ${sql.json({ withdrawn: true })})`;
   await publishArticle(articleId, released());
 
-  assert.equal((await get(`/api/site/items/${articleId}`)).status, 404, "detail returns 404 when analysis sets withdrawn");
+  const withdrawnDetail = await get(`/api/site/items/${articleId}`);
+  assert.equal(withdrawnDetail.status, 410, "detail returns 410 when analysis sets withdrawn");
+  assert.equal(JSON.parse(withdrawnDetail.body).error, "gone");
+  assert.equal(JSON.parse(withdrawnDetail.body).code, "withdrawn");
   const [pub] = await sql<{ visibility: string }[]>`SELECT visibility FROM publications WHERE article_id = ${articleId}`;
   assert.equal(pub!.visibility, "withdrawn");
+});
+
+test("item detail inlines story followups matching /api/site/stories/:publicId/followups", async () => {
+  const id1 = await article();
+  const id2 = await article();
+  const publicId = await storyFor(id1);
+  const [st] = await sql<{ id: number }[]>`SELECT id FROM stories WHERE public_id = ${publicId}`;
+  const [fact2] = await sql<{ id: number }[]>`INSERT INTO facts (public_id, story_id, title) VALUES (${`fact2-${publicId}`}, ${st!.id}, ${`FACT2-${T}`}) RETURNING id`;
+  await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${fact2!.id}, ${id2}, 'primary')`;
+  await publishArticle(id1, released());
+  await publishArticle(id2, released());
+  const detail = JSON.parse((await get(`/api/site/items/${id1}`)).body);
+  assert.ok(detail.story && detail.story.publicId === publicId);
+  assert.ok(detail.followups && Array.isArray(detail.followups.items));
+  const exclude = detail.developments?.length && detail.group ? [detail.group.factId, ...(detail.group.alsoFactIds ?? [])] : [];
+  const q = exclude.length ? `?exclude=${exclude.join(",")}` : "";
+  const endpoint = JSON.parse((await get(`/api/site/stories/${publicId}/followups${q}`)).body);
+  assert.deepEqual(detail.followups, endpoint);
 });
 
 test("restoring normal display after a clean update never re-exposes pre-suppression ledger payloads", async () => {

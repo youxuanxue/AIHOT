@@ -1,12 +1,12 @@
 // Shared HTTP helpers: Problem JSON, public API headers, ETag / 304, strict query parsing.
-import { createHash } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { POLICY } from "@aihot/site";
 import { etagMatches, NO_STORE, PUBLIC_API_CORS, type ProblemDetails } from "@aihot/contracts/http-policy";
+import { weakEtag } from "@aihot/backend/lib/ids";
 import { siteUrl } from "@aihot/backend/publication/links";
 import type { JsonNotice } from "@aihot/backend/modules";
 
-export { etagMatches };
+export { etagMatches, weakEtag };
 
 const IF_NONE_MATCH = "if-none-match" as const;
 
@@ -24,6 +24,7 @@ const PROBLEM_TITLES: Record<number, string> = {
   404: "Not found",
   405: "Method not allowed",
   409: "Conflict",
+  410: "Gone",
   429: "Too many requests",
   500: "Internal error",
   503: "Temporarily unavailable",
@@ -35,6 +36,11 @@ export interface ProblemInit extends Pick<ProblemDetails, "status" | "code" | "d
 }
 
 export function sendProblem(req: FastifyRequest, reply: FastifyReply, p: ProblemInit) {
+  return reply.send(problemPayload(req, reply, p));
+}
+
+/** Also usable from onSend, where Fastify expects a replacement payload rather than a second send(). */
+export function problemPayload(req: FastifyRequest, reply: FastifyReply, p: ProblemInit) {
   const body: ProblemDetails = {
     type: p.type ?? `/problems/${p.code.replace(/_/g, "-")}`,
     title: p.title ?? PROBLEM_TITLES[p.status] ?? "Error",
@@ -48,12 +54,12 @@ export function sendProblem(req: FastifyRequest, reply: FastifyReply, p: Problem
   if (p.retryAfter !== undefined) {
     reply.header("Retry-After", String(p.retryAfter));
   }
-  return reply
+  reply
     .code(p.status)
     .header("Content-Type", "application/problem+json")
     .header("X-Request-Id", req.id)
-    .header("Cache-Control", p.cacheControl ?? NO_STORE)
-    .send(Buffer.from(JSON.stringify(body)));
+    .header("Cache-Control", p.cacheControl ?? NO_STORE);
+  return Buffer.from(JSON.stringify(body));
 }
 
 export interface PublicHeadersOptions {
@@ -91,8 +97,12 @@ export function appendLink(reply: FastifyReply, value: string): void {
   }
 }
 
-export function weakEtag(prefix: string, body: string): string {
-  return `W/"${prefix}-${createHash("sha256").update(body).digest("hex").slice(0, 16)}"`;
+export function applyEtagHeaders(reply: FastifyReply, etag: string, cacheControl: string) {
+  reply.header("ETag", etag).header("Cache-Control", cacheControl).header("Vary", "Accept-Encoding");
+}
+
+export function applyPageMarkdownHeaders(reply: FastifyReply, path: string) {
+  reply.header("X-Robots-Tag", "noindex").header("Link", `<${siteUrl(path)}>; rel="canonical"`);
 }
 
 /**
@@ -103,8 +113,8 @@ export function weakEtag(prefix: string, body: string): string {
 export function sendJsonWithEtag(req: FastifyRequest, reply: FastifyReply, body: unknown, opts: { etagPrefix: string; cacheControl: string; etagOf?: unknown }) {
   const text = opts.etagOf === undefined ? JSON.stringify(body) : undefined;
   const etag = weakEtag(opts.etagPrefix, text ?? JSON.stringify(opts.etagOf));
-  reply.header("ETag", etag).header("Cache-Control", opts.cacheControl).header("Vary", "Accept-Encoding");
-  if (etagMatches(req.headers["if-none-match"], etag)) return reply.code(304).send();
+  applyEtagHeaders(reply, etag, opts.cacheControl);
+  if (etagMatches(req.headers[IF_NONE_MATCH], etag)) return reply.code(304).send();
   return reply.header("Content-Type", "application/json; charset=utf-8").send(text ?? JSON.stringify(body));
 }
 
@@ -123,14 +133,14 @@ export function sendJsonWithNotice(req: FastifyRequest, reply: FastifyReply, bod
 
 export function sendTextWithEtag(req: FastifyRequest, reply: FastifyReply, text: string, opts: { etagPrefix: string; cacheControl: string; contentType: string }) {
   const etag = weakEtag(opts.etagPrefix, text);
-  reply.header("ETag", etag).header("Cache-Control", opts.cacheControl).header("Vary", "Accept-Encoding");
-  if (etagMatches(req.headers["if-none-match"], etag)) return reply.code(304).send();
+  applyEtagHeaders(reply, etag, opts.cacheControl);
+  if (etagMatches(req.headers[IF_NONE_MATCH], etag)) return reply.code(304).send();
   return reply.header("Content-Type", opts.contentType).send(text);
 }
 
 /** A readable alternative for machine readers; search engines index its canonical web page. */
 export function sendPageMarkdown(req: FastifyRequest, reply: FastifyReply, text: string, opts: { path: string; etagPrefix: string; cacheControl: string }) {
-  reply.header("X-Robots-Tag", "noindex").header("Link", `<${siteUrl(opts.path)}>; rel="canonical"`);
+  applyPageMarkdownHeaders(reply, opts.path);
   return sendTextWithEtag(req, reply, text, { ...opts, contentType: "text/markdown; charset=utf-8" });
 }
 

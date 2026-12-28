@@ -15,11 +15,18 @@
 import assert from "node:assert/strict";
 import { before, after, test } from "node:test";
 import { chromium, webkit, expect, type Browser } from "@playwright/test";
+import { ENGLISH } from "@aihot/contracts/english";
+import { parsePoolTab, POOL_FIELDS } from "@aihot/contracts/pool-filters";
+import { ITEM_COPY } from "@aihot/site";
 import type { ReportDetail } from "@aihot/contracts/reports";
 import { FIXTURE_AT as at, fakeApi, feedItem, itemDetail, startWebServer, visit, type WebServer } from "./web-server.ts";
 
 const item = feedItem({id:'navigation-fixture',title:'性能检查文章'});
 const detail = itemDetail({id:item.id,title:item.title,originalTitle:'Fixture article'});
+const topic = {
+  slug: "openai", name: "OpenAI", group: "company", groupName: "公司", definition: "Fixture",
+  brand: null, total: 2, poolTotal: 2, recent: 2, indexable: true, latest: null,
+};
 const codeSource='import json\n\nwith open("data.json") as file:\n    data = json.load(file)\n\nfor record in data:\n    print(record["title"])\n';
 const readerBody=Array.from({length:30},(_,i)=>`<p>阅读段落 ${i}：先阅读文章，再查看后面的代码和图片。正文保持可读，图片和代码在需要时增强。</p>`).join('')
   +`<pre><code>${codeSource}</code></pre><pre><code>x = 1</code></pre>`
@@ -40,8 +47,15 @@ const api=fakeApi((url,res,req)=>{
   if(p==='/api/site/track')return;
   hits.push(req.url!);
   if(p===failing){res.statusCode=503;return {code:'unavailable'};}
-  if(p==='/api/site/search/suggestions')return {topics:[{slug:'openai',name:'OpenAI',group:'company'}],hot:[{rank:1,title:'建议版本 '+suggestionsVersion,to:'/story/fixture'}]};
+  if(p==='/api/site/search/suggestions'||p==='/api/site/en/search/suggestions')return {
+    topics:[{slug:'openai',name:'OpenAI',group:'company',aliases:['OpenAI Foundation']},{slug:'cursor',name:'Cursor',group:'company',aliases:['Grok Build']}],
+    hot:[{rank:1,title:'建议版本 '+suggestionsVersion,to:'/story/fixture'}],
+  };
   if(p==='/api/site/topics')return {groups:[],topics:[{slug:'openai',name:'OpenAI',group:'company',definition:'Fixture',brand:null,total:0,recent:0,indexable:false,latest:null}]};
+  if (p === "/api/site/topics/openai" || p === "/api/site/en/topics/openai") {
+    const page = Number(url.searchParams.get("page"));
+    return { topic, modules: {}, items: [item], tagTopics: {}, page, pageCount: 2, pageSize: 1 };
+  }
   if(p==='/api/site/hot')return {computedAt:at,windowHours:48,entries:[{rank:1,story:{publicId:'fixture',title:'建议版本 '+suggestionsVersion},heat:10,trend:'flat',trendPct:0,badges:[],participantCount:0,sourceCount:0,sourceNames:[],participants:[],spark:[],summary:null,latest:null,cover:null}]};
   if(p==='/api/site/timeline'){
     res.setHeader('X-Accel-Expires','@'+(Math.floor(Date.now()/1000)+ttl));
@@ -53,9 +67,17 @@ const api=fakeApi((url,res,req)=>{
     }
     return {filters:{channel:'all',category,tag:null},cards:[{key:shown.id,anchorAt:at,item:shown,group:null}],nextCursor:null,hot:null,dayCounts:{'2026-10-04':1}};
   }
-  if(p==='/api/site/pool'){
+  if(p==='/api/site/pool'||p==='/api/site/en/pool'){
+    const filters = { channel: 'all', category: null, tag: null, q: url.searchParams.get('q'), ...parsePoolTab(url.searchParams.get('tab')) };
+    if(url.searchParams.get('q')==='OpenAI'){
+      const latest=feedItem({id:'latest',title:'Latest'});
+      const first=feedItem({id:'first',title:'First',timelineAt:'2026-09-05T07:00:00Z'});
+      const second=feedItem({id:'second',title:'Second',timelineAt:'2026-09-05T06:00:00Z'});
+      const items=filters.tab==='relevance'?[first,latest,second]:[latest,first,second];
+      return {filters,items,page:1,pageCount:1,total:3,todayCount:0,freshness:at};
+    }
     const page=Number(url.searchParams.get('page')||1);
-    return {filters:{channel:'all',category:null,tag:null,q:null,tab:'time'},items:[{...item,title:'全部第 '+page+' 页'}],page,pageCount:3,total:3,todayCount:1,freshness:at};
+    return {filters,items:[{...item,title:'全部第 '+page+' 页'}],page,pageCount:3,total:3,todayCount:1,freshness:at};
   }
   if(p==='/api/site/items/navigation-fixture')return detail;
   if(p==='/api/site/items/navigation-fixture/original')return {...detail,body:{zh:null,original:'<p>Original fixture</p>',zhKind:null,complete:true},bodyLanguage:'original'};
@@ -83,6 +105,32 @@ before(async()=>{
 after(async()=>{
   await chrome?.close();await safari?.close();
   await web?.stop();
+});
+
+test("WebKit can open a topic directly and turn to its archive without reloading the site", async () => {
+  for (const prefix of ENGLISH ? ["", "/en"] : [""]) {
+    const page = await safari.newPage();
+    try {
+      const path = prefix + "/topics/openai";
+      const errors: string[] = [];
+      page.on("pageerror", error => errors.push(error.message));
+      page.on("console", message => {
+        if (message.type() === "error" && /TypeError|ReferenceError/.test(message.text())) errors.push(message.text());
+      });
+      await visit(page, origin + path);
+      await expect(page).toHaveTitle(/OpenAI/);
+      await expect(page.getByRole("heading", { level: 1, name: /OpenAI/ })).toBeVisible();
+      const archive = page.locator(`main a[href="${path}/page/2"]`).first();
+      const navigation = page.waitForResponse(response => new URL(response.url()).pathname === path + "/page/2.data");
+      await archive.click();
+      assert.equal((await navigation).status(), 200);
+      await expect(page).toHaveTitle(prefix ? /Page 2/ : /第 2 页/);
+      await expect(page.getByRole("link", { name: item.title, exact: true }).first()).toBeVisible();
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  }
 });
 
 // One engine per behaviour: WebKit for what phone readers do (iPhone Safari), Chromium for desktop-only
@@ -123,7 +171,7 @@ test('hover downloads nothing, a press fetches article data once for its click, 
     await link.evaluate(a=>{for(const type of ['touchstart','touchmove'])a.dispatchEvent(new TouchEvent(type,{bubbles:true,cancelable:true,composed:true}));});
     await page.clock.install();
     await link.hover();await page.clock.runFor(300);
-    await page.getByRole('heading',{name:'精选',exact:true}).click();
+    await page.getByRole('heading',{level:1}).click();
     assert.equal(hits.slice(start).filter(x=>x.startsWith('/api/site/items/')).length,0);
     await link.click();await expect(page.getByText('固定正文',{exact:true})).toBeVisible();
     assert.equal(hits.slice(start).filter(x=>x.startsWith('/api/site/items/')).length,1,'the click reuses the prefetch its press started');
@@ -132,9 +180,30 @@ test('hover downloads nothing, a press fetches article data once for its click, 
       await visit(freshPage,origin+'/');failing='/api/site/items/navigation-fixture';
       const failed=freshPage.waitForResponse(r=>r.url().includes('/items/navigation-fixture.data')&&r.status()===503);
       await freshPage.getByRole('link',{name:'性能检查文章',exact:true}).dispatchEvent('pointerdown',press);await failed;
-      await expect(freshPage.getByRole('heading',{name:'精选',exact:true})).toBeVisible();
+      await expect(freshPage.getByRole('heading',{level:1})).toBeVisible();
     }finally{await fresh.close();}
   }finally{failing='';await context.close();}
+});
+
+test('readers can open an article from a homepage with a double slash and return to their filter', async () => {
+  const context = await chrome.newContext();
+  const page = await context.newPage();
+  const home = origin + '//?category=ai-models';
+  try {
+    await visit(page, home);
+    await expect(page).toHaveURL(home);
+    const link = page.getByRole('link', { name: '分类 ai-models', exact: true });
+    await link.hover();
+    await page.mouse.down();
+    await expect(link).toBeVisible();
+    await page.mouse.up();
+    await expect(page.getByText('固定正文', { exact: true })).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL(home);
+    await expect(link).toBeVisible();
+  } finally {
+    await context.close();
+  }
 });
 
 test('SSR all-pages and report kinds return offline with their own content',async()=>{
@@ -170,6 +239,22 @@ test('a past month opened on the daily archive does not travel to the weekly pag
     // the archive column must list the week itself.
     await expect(page.getByRole('navigation',{name:'周报历史'}).locator('a[href="/weekly/2026-W40"]')).toBeVisible();
   }finally{await context.close();}
+});
+
+// Relevance splits September 5 into two runs. Switching back used to leave the first one above the latest result.
+test('search sorting keeps each report exactly once when relevance splits a day',async()=>{
+  const page=await chrome.newPage();
+  try{
+    for(const base of ENGLISH?['/all','/en/all']:['/all']){
+      await visit(page,origin+base+'?q=OpenAI');
+      const titles=page.locator('main article h3');
+      await expect(titles).toHaveText(['Latest','First','Second']);
+      await page.getByRole('link',{name:/^(按相关度|Most relevant)/}).click();
+      await expect(titles).toHaveText(['First','Latest','Second']);
+      await page.getByRole('link',{name:/^(按时间|Newest)/}).click();
+      await expect(titles).toHaveText(['Latest','First','Second']);
+    }
+  }finally{await page.close();}
 });
 
 // A prefetch of the newly selected link must not be mistaken for an explicit refresh of that page.
@@ -272,6 +357,121 @@ test('phone suggestions load only on opening, use one small read, retry failures
   }finally{failing='';await context.close();}
 });
 
+test("phone suggestions match exact history aliases in both languages", async () => {
+  for (const prefix of ENGLISH ? ["", "/en"] : [""]) {
+    const page = await safari.newPage({ viewport: { width: 390, height: 844 } });
+    try {
+      await visit(page, origin + prefix + "/all");
+      await page.getByRole("button", { name: prefix ? "Search" : "搜索", exact: true }).click();
+      const dialog = page.getByRole("dialog");
+      const field = dialog.getByRole("searchbox");
+      const link = dialog.getByRole("link", { name: /^(查看主题|Explore topic)/ });
+      await field.fill("Ｇｒｏｋ－Ｂｕｉｌｄ");
+      await expect(link).toHaveAttribute("href", prefix + "/topics/cursor");
+      await field.fill("openai foundation");
+      await expect(link).toHaveAttribute("href", prefix + "/topics/openai");
+      await field.fill("foundation");
+      await expect(link).toHaveCount(0);
+    } finally {
+      await page.close();
+    }
+  }
+});
+
+for (const phone of [false, true]) {
+  test(`All news on ${phone ? "phone" : "desktop"}: filter, page, search, clear and reuse a view`, {
+    skip: !ITEM_COPY.showScore || POOL_FIELDS.length < 2,
+  }, async () => {
+    const page = await (phone ? safari : chrome).newPage({ viewport: { width: phone ? 390 : 820, height: 844 } });
+    page.setDefaultTimeout(5_000);
+    const button = (name: string | RegExp) => page.getByRole("button", { name, exact: true });
+    const edit = async () => {
+      await button(/^筛选/).click();
+      if (phone) await button(/^技术方向与评分/).click();
+    };
+    const [a, b] = POOL_FIELDS;
+    const fields = a.slug + "." + b.slug;
+    const view = "time." + fields + ".55";
+    try {
+      await visit(page, origin + "/all?page=2");
+      await edit();
+      await button(b.name).click();
+      await button(a.name).click();
+      await button("55+").click();
+      await button("查看动态").click();
+      await expect(page).toHaveURL(origin + "/all?tab=" + view);
+      await page.getByRole("link", { name: "下一页" }).click();
+      await expect(page).toHaveURL(origin + "/all?tab=" + view + "&page=2");
+      await edit();
+      await button("重置").click();
+      await page.getByRole("dialog", { name: /筛选动态|技术方向与评分/ }).getByRole("button", { name: "取消" }).click();
+      await expect(page.getByRole("link", { name: /^取消最低评分/ })).toBeVisible();
+      await expect(page.getByText("全部第 2 页")).toBeVisible();
+      if (phone) await button("搜索").click();
+      const query = page.getByRole(phone ? "searchbox" : "textbox", { name: "搜索标题和摘要" });
+      await query.fill("OpenAI");
+      await query.press("Enter");
+      await page.getByRole("link", { name: /^按相关度/ }).click();
+      await expect(page).toHaveURL(origin + "/all?q=OpenAI&tab=relevance." + fields + ".55");
+      await page.getByRole("link", { name: "清空技术方向与评分" }).click();
+      await expect(page).toHaveURL(origin + "/all?q=OpenAI&tab=relevance");
+      await visit(page, origin + "/all");
+      await edit();
+      await button(/^沿用上次/).click();
+      await expect(page).toHaveURL(origin + "/all?tab=" + view);
+      await page.getByRole("link", { name: /^取消最低评分/ }).click();
+      await expect(page).toHaveURL(origin + "/all?tab=time." + fields);
+    } finally {
+      await page.close();
+    }
+  });
+}
+
+test("Safari 13 can follow system colours and open and close mobile search", { timeout: 30_000 }, async () => {
+  const context = await safari.newContext({ viewport: { width: 390, height: 844 }, colorScheme: "light" });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  page.on("console", message => {
+    if (message.type() === "error" && /TypeError|ReferenceError/.test(message.text())) errors.push(message.text());
+  });
+  try {
+    // Safari before 14 exposes only addListener/removeListener on its media queries.
+    await page.addInitScript(() => {
+      const matchMedia = window.matchMedia.bind(window);
+      window.matchMedia = media => {
+        const query = matchMedia(media);
+        Object.defineProperties(query, {
+          addEventListener: { value: undefined },
+          removeEventListener: { value: undefined },
+        });
+        return query;
+      };
+    });
+    await visit(page, origin + "/");
+    await expect(page.getByRole("link", { name: item.title, exact: true })).toBeVisible();
+    await page.emulateMedia({ colorScheme: "dark" });
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await page.emulateMedia({ colorScheme: "light" });
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+
+    await page.getByRole("button", { name: "搜索", exact: true }).click();
+    const dialog = page.locator('[role="dialog"][aria-label="搜索"]');
+    await expect(dialog.getByRole("searchbox")).toBeFocused();
+    await page.setViewportSize({ width: 900, height: 844 });
+    await expect(dialog).toHaveAttribute("inert", "");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: "搜索", exact: true }).click();
+    await expect(dialog.getByRole("searchbox")).toBeFocused();
+    await dialog.getByRole("button", { name: "取消", exact: true }).click();
+    await expect(dialog).toHaveAttribute("inert", "");
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
 test('reader enhancements wait for visible code and update only the picture that loaded',async()=>{
   const context=await safari.newContext({viewport:{width:390,height:844}});
   const page=await context.newPage();
@@ -342,7 +542,8 @@ test('deep reading returns to its anchor, including folded dates',async()=>{
   try{
     await visit(page,origin+'/?tag=long-reading');
     await expect(page.locator('[data-card-key]')).toHaveCount(180);
-    await page.getByRole('button',{name:'收起10月4日',exact:true}).click();
+    // A day of another year carries its year (monthDay), so from 2027 on this fixture's day reads 2026年10月4日.
+    await page.getByRole('button',{name:/^收起(?:2026年)?10月4日$/}).click();
     await expect(page.locator('[data-card-key]')).toHaveCount(120);
     await page.getByRole('link',{name:'长列表文章 160',exact:true}).scrollIntoViewIfNeeded();
     const readingCard = () => page.evaluate(() => {
@@ -356,6 +557,6 @@ test('deep reading returns to its anchor, including folded dates',async()=>{
     await page.goBack();
     await expect(page.locator('[data-card-key]')).toHaveCount(120);
     await expect.poll(readingCard).toBe(before);
-    await expect(page.getByRole('button',{name:'展开10月4日',exact:true})).toBeVisible();
+    await expect(page.getByRole('button',{name:/^展开(?:2026年)?10月4日$/})).toBeVisible();
   }finally{await context.close();}
 });

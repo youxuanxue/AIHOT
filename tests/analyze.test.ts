@@ -1,8 +1,8 @@
 import { pollFor } from "./poll.ts";
-// The judging and writing steps (editorial/analyze.ts): the prefilter decides relevance, two scores
-// against the source's threshold (its tier's, raised by its class) decide 精选, selected and near-selected items are written by the content
-// understanding and the rest by the title/summary translation, a structure step gives the category,
-// subjects and fact. Material with only a feed summary has its page fetched first.
+// The judging and writing steps (editorial/analyze.ts): the prefilter decides relevance, scoring runs
+// one call first and adds a second independent call inside the critical band around the source's threshold
+// (`[threshold - 12, threshold + 12]`), selected items run structure + content understanding and unselected
+// items merge structure + summary when both share a model. Material with only a feed summary has its page fetched first.
 import { gate, pointModels, Reply, stub, tag } from "./setup.ts";
 import { analysisStep, SELECTING_SCORE, type AnalysisStep } from "./analysis-steps.ts";
 import assert from "node:assert/strict";
@@ -10,12 +10,18 @@ import { spawn } from "node:child_process";
 import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
-import { analyzeArticle, buildMaterial, loadAnalyzeInput, normalizeAnalysis, normalizeStructure, runAnalysis, selectionThreshold, StructureSchema, type AnalyzeInputArticle, UNDERSTAND_FLOOR } from "@aihot/backend/editorial/analyze";
+import { analyzeArticle, buildMaterial, loadAnalyzeInput, normalizeAnalysis, normalizeStructure, runAnalysis, SCORE_CRITICAL_BAND, selectionThreshold, StructureSchema, type AnalyzeInputArticle, UNDERSTAND_FLOOR } from "@aihot/backend/editorial/analyze";
+import { overrideFields } from "@aihot/backend/admin/content";
 import { createSource, updateSource } from "@aihot/backend/admin/sources";
+import { collectFindings } from "@aihot/backend/operations/alerts";
 import { processArticle, queueProcessing } from "@aihot/backend/jobs/content";
+import { publishArticle } from "@aihot/backend/publication/publish";
 import { isPoolEligible } from "@aihot/backend/publication/rules";
 import { getBoss, QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
-import { compactAnswerFirstSummary, enforceIdentity, MAX_BODY_CHARS, parseTranslateOutput } from "@aihot/backend/editorial/writing";
+import { buildShortTweetPrompt, compactAnswerFirstSummary, enforceIdentity, MAX_BODY_HEAD_CHARS, MAX_BODY_TAIL_CHARS, parseTranslateOutput, translateInputOf } from "@aihot/backend/editorial/writing";
+import { ModelOutputError } from "@aihot/backend/providers/receipts";
+import { MODELS } from "@aihot/backend/providers/llm";
+import { invalidateModelCache } from "@aihot/backend/editorial/models";
 import { READER_WORDING } from "@aihot/industry/wording";
 import { SELECTION } from "@aihot/industry/selection";
 import { ITEM_TYPES } from "@aihot/industry/taxonomy";
@@ -27,19 +33,42 @@ const CLASSED_SOURCE = `test-analyze-classed-${T}`;
 
 interface Req { step: AnalysisStep; marker: string; user: string }
 const requests: Req[] = [];
-const MARKERS = ["CLEAR", "RESCUE", "LOW", "OFFTOPIC", "BARE", "VAGUE", "THIN", "SENSITIVE", "推文", "WORDY", "REFUSAL", "RENUMBER", "UNMENDED", "ECOSYS", "BAD_STRUCT"];
-// The scores sit a few points around the pack's T1 threshold and understand floor, so each case means
-// the same after a site recalibrates them: selected when the two add up to 2 × T1, written like a
-// selected item when they add up to more than 2 × FLOOR, translated otherwise.
+const MARKERS = ["OUTAGE_SHORT", "OUTAGE_ARTICLE", "OUTAGE_TITLEONLY", "CLEAR", "EARLY_HIGH", "EARLY_LOW", "NEAR_UNSEL", "LOW", "OFFTOPIC", "BARE", "VAGUE", "THIN", "SENSITIVE", "推文", "WORDY", "REFUSAL", "RENUMBER", "UNMENDED", "SLIPPED", "UNFIXED", "DOUBLED", "ECOSYS", "CLASS_RAISE_BAND", "BAD_STRUCT", "BAD_MERGED_KEY", "BAD_MERGED_EMPTY", "SPLIT_MODEL", "UNCONFIRMED_EMPTY", "UNCONFIRMED_SUMMARY"];
+// The scores sit around the pack's T1 threshold and critical band, so each case means the same
+// after a site recalibrates them: in-band scores take two votes, out-of-band scores early-stop after one,
+// selected items run content understanding and unselected items run merged structure+summary.
 const T1 = selectionThreshold({ tier: "T1" })!;
 const T2 = selectionThreshold({ tier: "T2" })!;
 const FLOOR = UNDERSTAND_FLOOR;
 // A pack class whose floor lies between the official and the media threshold: it raises the first, not the second.
 const [CLASS, CLASS_FLOOR] = Object.entries(SELECTION.classes).map(([key, c]) => [key, c.threshold] as const).find(([, t]) => t > T1 && t < T2) ?? [undefined, NaN];
 const scoreAnswers: Record<string, number[]> = {
-  CLEAR: [T1 + 3, T1 - 1], RESCUE: [FLOOR + 1, FLOOR], LOW: [FLOOR, FLOOR - 1], THIN: [T1, T1], SENSITIVE: [T1, T1], 推文: [FLOOR, FLOOR],
-  BARE: [FLOOR - 2, FLOOR - 4], VAGUE: [T1, T1 + 2], WORDY: [T1, T1], REFUSAL: [T1, T1], RENUMBER: [T1, T1], UNMENDED: [T1, T1],
+  CLEAR: [T1 + 3, T1 - 1],
+  EARLY_HIGH: [Math.min(100, T1 + SCORE_CRITICAL_BAND + 5), 0],
+  EARLY_LOW: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 5), 100],
+  NEAR_UNSEL: [T1 - 1, T1 - 2],
+  LOW: [FLOOR, FLOOR - 1],
+  THIN: [T1, T1],
+  SENSITIVE: [T1, T1],
+  推文: [FLOOR, FLOOR],
+  BARE: [FLOOR - 2, FLOOR - 4],
+  VAGUE: [T1, T1 + 2],
+  WORDY: [T1, T1],
+  REFUSAL: [T1, T1],
+  RENUMBER: [T1, T1],
+  UNMENDED: [T1, T1],
+  SLIPPED: [T1, T1],
+  UNFIXED: [T1, T1],
+  DOUBLED: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 5)],
   ECOSYS: [CLASS_FLOOR, CLASS_FLOOR - 1],
+  CLASS_RAISE_BAND: [Math.min(100, T1 + SCORE_CRITICAL_BAND + 3), CLASS_FLOOR - 2],
+  BAD_MERGED_KEY: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 5)],
+  BAD_MERGED_EMPTY: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 5)],
+  SPLIT_MODEL: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 6)],
+  OUTAGE_SHORT: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 7)],
+  OUTAGE_ARTICLE: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 7)],
+  OUTAGE_TITLEONLY: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 7)],
+  UNCONFIRMED_SUMMARY: [Math.max(0, T1 - SCORE_CRITICAL_BAND - 9)],
 };
 
 const WORDY = ["WORDY", "REFUSAL", "RENUMBER", "UNMENDED"];
@@ -54,6 +83,8 @@ const provider = await stub(async (_hit, req) => {
   const step = analysisStep(req.body);
   const marker = MARKERS.find((m) => user.includes(m)) ?? "";
   requests.push({ step, marker, user });
+  // An outage of the writing model (the outage test's own primary); its backup at another provider answers.
+  if (marker.startsWith("OUTAGE") && (body as { model?: string }).model === "test-outage-primary") return new Reply(503, { error: "temporary outage" });
   const answer = (content: unknown) => ({ id: `stub-${requests.length}`, model: "stub", choices: [{ message: { content: typeof content === "string" ? content : JSON.stringify(content) } }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } });
   if (step === "prefilter" && prefilterHold) {
     const waiting = prefilterHold;
@@ -65,6 +96,10 @@ const provider = await stub(async (_hit, req) => {
   // Copy with a word a site keeps from readers (added to the pack's list below), and its mended form: whole (WORDY),
   // refused by the provider, with a number changed, or with as many such words as before.
   if (step === "understand" && WORDY.includes(marker)) return answer({ itemType: ITEM_TYPES[0], authorRole: "principal", tags: [], editorialJudgment: `理由里有禁用词 ${marker}`, titleZh: `标题里有禁用词 ${marker}`, summaryZh: `${marker} 的摘要。第二句补充 3 个数字。` });
+  // An amount ten times the original's, and its mended form: right (SLIPPED), or right with another number changed (UNFIXED).
+  if (step === "understand" && (marker === "SLIPPED" || marker === "UNFIXED")) return answer({ itemType: ITEM_TYPES[0], authorRole: "observer", tags: [], editorialJudgment: `理由 ${marker}`, titleZh: `2000 亿美元融资受阻 ${marker}`, summaryZh: `${marker} 的目标从 300 亿美元下调。第二句说有 3 家投资方。` });
+  if (step === "figures" && marker === "DOUBLED") return answer({ titleZh: `速度快 17 倍 ${marker}`, summaryZh: `${marker} 快 17 倍。第二句补充影响。`, reasonZh: null });
+  if (step === "figures") return answer({ titleZh: `200 亿美元融资受阻 ${marker}`, summaryZh: `${marker} 的目标从 300 亿美元下调。第二句说有 ${marker === "UNFIXED" ? 5 : 3} 家投资方。`, reasonZh: `理由 ${marker}` });
   // A refusal in a provider's own words: each provider words its own, and the same request would meet it again.
   if (step === "wording" && marker === "REFUSAL") return new Reply(400, { error: { message: "request refused", type: "invalid_request_error" } });
   if (step === "wording") {
@@ -73,12 +108,40 @@ const provider = await stub(async (_hit, req) => {
   }
   if (step === "understand") {
     if (marker === "SENSITIVE") return new Reply(400, { contentFilter: [{ level: 1, role: "user" }], error: { code: "1301", message: "系统检测到输入或生成内容可能包含不安全或敏感内容" } });
-    return answer({ itemType: "model_release", authorRole: "principal", tags: ["模型发布", "开源", "Agent", "不存在的标签"], editorialJudgment: `理由 ${marker}`, titleZh: `理解标题 ${marker}`, summaryZh: `理解摘要 ${marker}。第二句补充一个关键数字。` });
+    return answer({ itemType: "model_release", authorRole: "principal", ...(marker === "CLEAR" ? { tags: ["模型发布", "开源", "Agent", "不存在的标签"] } : {}), editorialJudgment: `理由 ${marker}`, titleZh: `理解标题 ${marker}`, summaryZh: `理解摘要 ${marker}。第二句补充一个关键数字。` });
   }
   if (step === "structure") {
     if (marker === "BAD_STRUCT") return answer("invalid output");
     return answer({ category: "ai-models", tags: ["模型发布", "推理"], subjects: ["anthropic", "unknown-co"], scope: "single", fact: { title: `事实 ${marker}`, subject: "某公司", action: "发布", object: "模型", occurredAt: null, evidence: "a lab released a model", conditions: [] } });
   }
+  if (step === "structure_summarize") {
+    if (marker === "DOUBLED") {
+      return answer({ category: "ai-products", tags: ["产品更新"], subjects: [], scope: "single", fact: null, titleZh: `速度快 17 17 倍 ${marker}`, summaryZh: `${marker} 快 17 倍。第二句补充影响。` });
+    }
+    if (marker === "BAD_MERGED_KEY") {
+      return answer({
+        category: "ai-models", tags: ["模型发布"], subjects: [], scope: "single", fact: null,
+        title_zh: "漂移键名标题", summary_zh: "漂移键名摘要。",
+      });
+    }
+    // What the backup wrote for a short post on the merged prompt (2026-12-10 replay): the post left in English.
+    if (marker === "OUTAGE_SHORT") {
+      return answer({ category: "ai-products", tags: ["产品更新"], subjects: [], scope: "single", fact: null, titleZh: "邀请观看直播", summaryZh: "the debate continues! come hang with us OUTAGE_SHORT" });
+    }
+    if (marker === "BAD_MERGED_EMPTY") {
+      return answer({
+        category: "ai-models", tags: ["模型发布"], subjects: [], scope: "single", fact: null,
+        titleZh: "   ", summaryZh: null,
+      });
+    }
+    return answer({
+      category: "ai-models", tags: ["模型发布", "推理"], subjects: ["anthropic", "unknown-co"], scope: "single",
+      fact: { title: `事实 ${marker}`, subject: "某公司", action: "发布", object: "模型", occurredAt: null, evidence: "a lab released a model", conditions: [] },
+      titleZh: `合并摘要标题 ${marker}`,
+      summaryZh: `合并摘要 ${marker}。第二句补充影响。`,
+    });
+  }
+  if (marker === "OUTAGE_TITLEONLY") return answer(`title_zh: 只有标题 ${marker}`);
   return answer(`title_zh: 翻译标题 ${marker}\nsummary_zh: 翻译摘要 ${marker}。第二句补充影响。`);
 });
 pointModels(provider.url);
@@ -88,6 +151,8 @@ before(async () => {
     (${SOURCE}, 'Test analyze source', 'rss', 'T1', 'editorial', '2100-01-01'),
     (${X_SOURCE}, 'Test X account', 'x_search', 'T1', 'editorial', '2100-01-01'),
     (${CLASSED_SOURCE}, 'Test official source that gets a class', 'rss', 'T1', 'editorial', '2100-01-01')`;
+  // The whole file runs within a minute, and an edition may send every step to one service.
+  await sql`UPDATE budgets SET per_minute = 10000`;
 });
 after(async () => {
   active?.scoreAnswer.open(); active?.structureAnswer.open(); active?.writingAnswer?.open();
@@ -162,21 +227,73 @@ test("the first copy stands when the provider refuses the mend, the mend changes
   }
 });
 
-test("structure retains grounded conditions, rejects invented or unseen quotes, and does not infer missing scope", async () => {
+const FUNDING = "The company struggles to close a $20 billion round, down from an original target of $30 billion. ".repeat(8);
+
+test("an amount that does not match the original goes back once to its writer, with the original", async () => {
+  const id = await article("SLIPPED", { bodyText: `SLIPPED: ${FUNDING} (${T})` });
+  await analyzeArticle(id);
+  const r = await row(id);
+  assert.deepEqual([r.title_zh, r.reason_zh, r.output.figureProblems], ["200 亿美元融资受阻 SLIPPED", "理由 SLIPPED", undefined], "the mended copy is stored");
+  const sent = requests.find((q) => q.marker === "SLIPPED" && q.step === "figures")!;
+  assert.match(sent.user, /标题里的“2000 亿”.*原文写的是“20 billion”，即 200 亿/);
+  assert.ok(sent.user.includes("struggles to close a $20 billion round"), "the original goes with it");
+  assert.ok(!sent.user.includes("“300 亿”"), "an amount the original has is not named");
+  const receipts = await sql<{ purpose: string; model: string }[]>`SELECT purpose, model FROM receipts WHERE subject = ${`article:${id}@1`} AND purpose IN ('understand_article', 'mend_figures')`;
+  assert.deepEqual([receipts.length, new Set(receipts.map((x) => x.model)).size], [2, 1], "the model that wrote it mends it");
+  await analyzeArticle(id);
+  assert.equal(calls("SLIPPED").filter((s) => s === "figures").length, 1, "analysing again does not pay for it again");
+});
+
+test("a mend that changes another number leaves the first copy, listed for a day until someone corrects it", async () => {
+  const id = await article("UNFIXED", { bodyText: `UNFIXED: ${FUNDING} (${T})` });
+  await analyzeArticle(id);
+  const r = await row(id);
+  assert.equal(r.title_zh, "2000 亿美元融资受阻 UNFIXED");
+  assert.equal(r.output.figureProblems.length, 1);
+  assert.equal(calls("UNFIXED").filter((s) => s === "figures").length, 1, "one mend, not more");
+  await getBoss(); // collectFindings reads the job tables
+  await publishArticle(id);
+  const listed = async (now = Date.now()) => (await collectFindings(now)).find((f) => f.key === "copy.figures" && f.detail!.includes(id));
+  const finding = (await listed())!;
+  assert.deepEqual([finding.level, finding.agentOnly], ["later", true]);
+  assert.match(finding.detail!, /标题里的“2000 亿”/);
+  assert.equal(await listed(Date.now() + 25 * 3600_000), undefined, "gone with the day");
+  await overrideFields(id, { fields: { category: "ai-products" }, reason: "分类不对", version: 0 }, "test");
+  assert.ok(await listed(), "a correction of something else leaves it listed");
+  await overrideFields(id, { fields: { title: "200 亿美元融资受阻" }, reason: "数字写错", version: 1 }, "test");
+  assert.equal(await listed(), undefined, "gone once corrected");
+});
+
+test("a number written twice in a row is mended in an unselected item's title too", async () => {
+  const id = await article("DOUBLED");
+  await analyzeArticle(id);
+  const r = await row(id);
+  assert.deepEqual([r.selected, r.title_zh], [false, "速度快 17 倍 DOUBLED"]);
+  assert.equal(calls("DOUBLED").filter((s) => s === "figures").length, 1, "its 17 is not held against the original, only the repetition");
+});
+
+test("structure retains head and tail grounded conditions, rejects omitted middle or invented quotes, and does not infer missing scope", async () => {
   const input = (await loadAnalyzeInput(await article("CONDITIONS", {
-    bodyText: "Preview is free for Pro users until October 10.\n" + "x".repeat(11000) + "\nOnly available in the US. " + "x".repeat(MAX_BODY_CHARS) + "This late detail was not sent.",
+    bodyText: "Preview is free for Pro users until October 10.\n"
+      + "x".repeat(MAX_BODY_HEAD_CHARS + 500)
+      + "\nThis middle detail was omitted.\n"
+      + "x".repeat(MAX_BODY_TAIL_CHARS + 500)
+      + "\nOnly available in the US.",
   })))!;
   input.translationZh = "仅中文译文中出现的限制";
   const frame = { title: "预览上线", evidence: "Preview is free for Pro users until October 10.", conditions: [
     { text: "仅Pro用户，免费至10月10日", quote: "Preview is free for Pro users until October 10." },
     { text: "仅限美国", quote: "Only available in the US." },
     { text: "无限免费", quote: "Unlimited free access for everyone." },
-    { text: "不在模型输入里的句子", quote: "This late detail was not sent." },
+    { text: "被省略的中段句子", quote: "This middle detail was omitted." },
   ] };
   const base = { category: "ai-models", tags: [], subjects: [], fact: frame };
   const out = normalizeStructure(StructureSchema.parse(base), input);
-  assert.ok(buildMaterial(input).includes("Only available in the US."), "a condition after the old 7000-character cutoff reaches the model");
-  assert.ok(buildMaterial(input).includes("后文未提供"));
+  const material = buildMaterial(input);
+  assert.ok(material.includes("Preview is free for Pro users until October 10."), "opening head condition reaches the model");
+  assert.ok(material.includes("Only available in the US."), "closing tail condition past 12K still reaches the model via head+tail truncation");
+  assert.ok(material.includes("此处省略中段"), "middle omission is stated explicitly");
+  assert.ok(!material.includes("This middle detail was omitted."), "omitted middle text is not sent");
   assert.equal(out.scope, "unknown", "an older result with a fact is not proof of single scope");
   assert.deepEqual(out.fact?.conditions, frame.conditions.slice(0, 2));
   assert.equal(out.fact?.evidence, frame.evidence);
@@ -196,14 +313,96 @@ test("structure retains grounded conditions, rejects invented or unseen quotes, 
   assert.equal(titleOnly.fact, null);
 });
 
-test("a near-selected item is written like a selected one; below the floor it is translated", async () => {
-  const near = await analyzeArticle(await article("RESCUE"));
-  assert.deepEqual([near!.output!.selected, near!.output!.reasonZh], [false, "理由 RESCUE"], `${FLOOR + 1} + ${FLOOR} > 2 × ${FLOOR}`);
-  const lowId = await article("LOW");
-  const low = await analyzeArticle(lowId);
-  assert.deepEqual([low!.output!.selected, low!.output!.titleZh, low!.output!.reasonZh], [false, "翻译标题 LOW", null]);
-  assert.deepEqual(calls("LOW").sort(), ["prefilter", "score", "score", "structure", "summarize"]);
-  assert.deepEqual((await row(lowId)).tags, ["模型发布", "推理", "Anthropic"], "structure tags");
+test("unselected items skip understand_article, merge structure+summary on a shared model, and early-stop scoring outside the critical band", async () => {
+  // Near-threshold unselected item (inside [T1-12, T1+12]): takes 2 score votes, skips understand_article, merges structure+summary in 1 call.
+  const nearId = await article("NEAR_UNSEL");
+  const near = await analyzeArticle(nearId);
+  assert.deepEqual([near!.output!.selected, near!.output!.titleZh, near!.output!.reasonZh], [false, "合并摘要标题 NEAR_UNSEL", null]);
+  assert.deepEqual(calls("NEAR_UNSEL").sort(), ["prefilter", "score", "score", "structure_summarize"]);
+  const nearRow = await row(nearId);
+  assert.equal(nearRow.receipt_ids.length, 4, "merged receipt is recorded once, not duplicated");
+  assert.equal(nearRow.output.writer, "summarize");
+  assert.deepEqual(nearRow.tags, ["模型发布", "推理", "Anthropic"], "merged call still produces grounded structure tags");
+
+  // Out-of-band clearly low score: early-stops after 1 score call + 1 merged structure_summarize call (3 receipts total).
+  const earlyLowId = await article("EARLY_LOW");
+  const earlyLow = await analyzeArticle(earlyLowId);
+  assert.deepEqual([earlyLow!.output!.selected, earlyLow!.output!.score, earlyLow!.output!.reasonZh], [false, Math.max(0, T1 - SCORE_CRITICAL_BAND - 5), null]);
+  assert.deepEqual(calls("EARLY_LOW").sort(), ["prefilter", "score", "structure_summarize"]);
+  assert.equal((await row(earlyLowId)).receipt_ids.length, 3);
+
+  // Out-of-band clearly high score: early-stops after 1 score call and still runs structure + understand (4 receipts total).
+  const earlyHighId = await article("EARLY_HIGH");
+  const earlyHigh = await analyzeArticle(earlyHighId);
+  assert.deepEqual([earlyHigh!.output!.selected, earlyHigh!.output!.score, earlyHigh!.output!.reasonZh], [true, Math.min(100, T1 + SCORE_CRITICAL_BAND + 5), "理由 EARLY_HIGH"]);
+  assert.deepEqual(calls("EARLY_HIGH").sort(), ["prefilter", "score", "structure", "understand"]);
+  assert.equal((await row(earlyHighId)).receipt_ids.length, 4);
+
+  // Missing/blank titleZh/summaryZh or drifted snake_case keys must fail with ModelOutputError and reject the receipt, never commit silent unknown.
+  for (const badMarker of ["BAD_MERGED_KEY", "BAD_MERGED_EMPTY"]) {
+    const badId = await article(badMarker);
+    await assert.rejects(analyzeArticle(badId), ModelOutputError, `${badMarker}: invalid merged copy triggers ModelOutputError`);
+    assert.equal((await sql`SELECT 1 FROM analyses WHERE article_id = ${badId}`).length, 0, `${badMarker}: no silent unknown analysis committed`);
+    const [badReceipt] = await sql<{ status: string }[]>`SELECT status FROM receipts WHERE purpose = 'structure_summarize_article' AND subject = ${`article:${badId}@1`}`;
+    assert.equal(badReceipt?.status, "failed", `${badMarker}: unusable merged response is rejected for retry`);
+  }
+
+  // Explicit split-model override falls back cleanly to separate structure + summarize calls.
+  const prevStructModel = process.env.STRUCTURE_MODEL;
+  process.env.STRUCTURE_MODEL = "qwen3.8-flash";
+  try {
+    const splitId = await article("SPLIT_MODEL");
+    const split = await analyzeArticle(splitId);
+    assert.deepEqual([split!.output!.selected, split!.output!.titleZh, split!.output!.reasonZh], [false, "翻译标题 SPLIT_MODEL", null]);
+    assert.deepEqual(calls("SPLIT_MODEL").sort(), ["prefilter", "score", "structure", "summarize"]);
+  } finally {
+    if (prevStructModel === undefined) delete process.env.STRUCTURE_MODEL;
+    else process.env.STRUCTURE_MODEL = prevStructModel;
+  }
+});
+
+test("in a DeepSeek outage the backup's merged answer keeps its structure; a short post's copy comes from the short-post prompt", async () => {
+  // The site's own pair (deepseek-flash, backed by glm-5.3-flash-backup) stands in as models of this test only: a site may set other ones.
+  const envs = { STRUCTURE_MODEL: process.env.STRUCTURE_MODEL, SUMMARIZE_MODEL: process.env.SUMMARIZE_MODEL };
+  MODELS["test-outage-primary"] = { ...MODELS["deepseek-flash"]!, key: "test-outage-primary", model: "test-outage-primary", service: "deepseek" };
+  MODELS["test-outage-backup"] = { ...MODELS["glm-5.3-flash"]!, key: "test-outage-backup", model: "test-outage-backup", service: "zhipu", fallbackFor: { summarize: "test-outage-primary" } };
+  process.env.STRUCTURE_MODEL = process.env.SUMMARIZE_MODEL = "test-outage-primary";
+  invalidateModelCache();
+  try {
+    const articleId = await article("OUTAGE_ARTICLE");
+    const merged = await analyzeArticle(articleId);
+    assert.deepEqual([merged!.output!.selected, merged!.output!.titleZh], [false, "合并摘要标题 OUTAGE_ARTICLE"]);
+    assert.deepEqual(calls("OUTAGE_ARTICLE").sort(), ["prefilter", "score", "structure_summarize", "structure_summarize"], "an article costs no extra call");
+
+    const text = `the debate continues! come hang with us OUTAGE_SHORT #t${T}`;
+    const { articleId: postId } = await upsertMaterial({
+      sourceId: X_SOURCE, url: "https://x.com/test/status/19000000000031", title: text, via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+      xPost: { tweetId: "19000000000031", authorName: "test", handle: "test", text },
+    });
+    const post = await analyzeArticle(postId);
+    assert.deepEqual([post!.output!.selected, post!.output!.titleZh, post!.output!.summaryZh], [false, "翻译标题 OUTAGE_SHORT", "翻译摘要 OUTAGE_SHORT。第二句补充影响。"]);
+    assert.deepEqual(calls("OUTAGE_SHORT").sort(), ["prefilter", "score", "structure_summarize", "structure_summarize", "summarize"], "the rewrite goes to the backup, not the failing primary again");
+    const r = await row(postId);
+    assert.deepEqual([r.category, r.receipt_ids.length], ["ai-products", 4], "the backup's structure stays, with the short-post copy's receipt beside it");
+    const summarize = requests.find((q) => q.marker === "OUTAGE_SHORT" && q.step === "summarize")!;
+    assert.equal(summarize.user, buildShortTweetPrompt(translateInputOf((await loadAnalyzeInput(postId))!)), "the short-post prompt, not the article one");
+
+    // A rewrite without a summary keeps the backup's complete merged copy instead of leaving the post without one.
+    const titleOnly = `the debate goes on OUTAGE_TITLEONLY #t${T}`;
+    const { articleId: titleOnlyId } = await upsertMaterial({
+      sourceId: X_SOURCE, url: "https://x.com/test/status/19000000000032", title: titleOnly, via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+      xPost: { tweetId: "19000000000032", authorName: "test", handle: "test", text: titleOnly },
+    });
+    const kept = await analyzeArticle(titleOnlyId);
+    assert.deepEqual([kept!.output!.relevance, kept!.output!.titleZh, kept!.output!.summaryZh], ["pass", "合并摘要标题 OUTAGE_TITLEONLY", "合并摘要 OUTAGE_TITLEONLY。第二句补充影响。"]);
+    assert.equal((await row(titleOnlyId)).receipt_ids.length, 4, "the rewrite's receipt is still recorded");
+  } finally {
+    for (const [key, value] of Object.entries(envs)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    delete MODELS["test-outage-primary"];
+    delete MODELS["test-outage-backup"];
+    invalidateModelCache();
+    await sql`DELETE FROM settings WHERE key LIKE 'model.circuit.%'`;
+  }
 });
 
 test("the prefilter's BLOCK stops everything; UNKNOWN with material goes on like PASS", async () => {
@@ -219,6 +418,20 @@ test("the prefilter's BLOCK stops everything; UNKNOWN with material goes on like
   const bare = await analyzeArticle(await article("BARE", { bodyText: null, excerpt: null, bodyStatus: "none" }));
   assert.deepEqual([bare!.output!.relevance, bare!.output!.selected, bare!.output!.score], ["unknown", false, null]);
   assert.deepEqual(calls("BARE"), []);
+});
+
+test("an unconfirmed fetch with nothing to fall back on still waits for the page; with an excerpt it is judged on that", async () => {
+  // No body and no excerpt: a judgement would run on the title alone and strand the article unjudged.
+  const empty = await article("UNCONFIRMED_EMPTY", { bodyText: null, excerpt: null, bodyStatus: "unconfirmed" });
+  const first = await analyzeArticle(empty);
+  assert.deepEqual([first!.needsBody, first!.output], [true, null], "waits for the page again");
+  assert.deepEqual(calls("UNCONFIRMED_EMPTY"), [], "no model call on an empty basis");
+  // The excerpt is the floor the degradation needs: the article is judged on it.
+  const judged = await article("UNCONFIRMED_SUMMARY", { bodyText: null, bodyStatus: "unconfirmed", excerpt: `UNCONFIRMED_SUMMARY: a feed summary to judge on (${T}).` });
+  const second = await analyzeArticle(judged);
+  assert.equal(second!.output!.relevance, "pass");
+  assert.equal(second!.output!.selected, false);
+  assert.deepEqual(calls("UNCONFIRMED_SUMMARY").sort(), ["prefilter", "score", "structure_summarize"]);
 });
 
 test("a feed summary alone: the article page is fetched first, then the whole article is judged", async () => {
@@ -282,7 +495,7 @@ test("a source class raises its tier's threshold to the class floor and never lo
   assert.equal(selectionThreshold({ tier: "EXCLUDE_MP", selectionClass: CLASS }), null, "a tier without a threshold stays out of 精选");
 });
 
-test("after the admin gives a source a class, analysing again holds the paid scores against the class floor", async () => {
+test("after the admin gives a source a class, analysing again reuses paid scores and fetches a 2nd vote only if the new threshold puts s1 in-band", async () => {
   // Scores that select from an ordinary official source and stay under the class floor.
   const id = await article("ECOSYS", { sourceId: CLASSED_SOURCE });
   const first = await analyzeArticle(id);
@@ -290,12 +503,60 @@ test("after the admin gives a source a class, analysing again holds the paid sco
   const version = async () => (await sql<{ updated_at: Date }[]>`SELECT updated_at FROM sources WHERE id = ${CLASSED_SOURCE}`)[0]!.updated_at.toISOString();
   await assert.rejects(updateSource(CLASSED_SOURCE, { patch: { selection_class: "not-a-class" }, version: await version() }, "test"), "only the pack's classes");
   await updateSource(CLASSED_SOURCE, { patch: { selection_class: CLASS }, version: await version(), reason: "test" }, "test");
-  const hits = provider.hits();
+  const scoreCallsBefore = calls("ECOSYS").filter((s) => s === "score" || s === "prefilter").length;
   const again = await analyzeArticle(id);
-  assert.equal(provider.hits(), hits, "the same paid answers: the class is not part of any model input");
-  assert.deepEqual([again!.output!.selected, again!.output!.score, (await row(id)).output.threshold], [false, CLASS_FLOOR - 1, CLASS_FLOOR]);
-  const created = await createSource({ id: `test-classed-new-${T}`, name: "Created with a class", kind: "rss", config: { feedUrl: `https://example.com/feed-${T}.xml` }, tier: "T1", selection_class: CLASS }, "test");
+  assert.equal(calls("ECOSYS").filter((s) => s === "score" || s === "prefilter").length, scoreCallsBefore, "prefilter and both score receipts are reused: the class is not part of any model input");
+  assert.deepEqual([again!.output!.selected, again!.output!.score, (await row(id)).output.threshold, again!.output!.reasonZh], [false, CLASS_FLOOR - 1, CLASS_FLOOR, null]);
+
+  // An article that early-stopped on 1 vote under T1 reuses vote-1 and adds vote-2 once raised to CLASS_FLOOR.
+  const raiseSource = `test-analyze-classed-raise-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at) VALUES (${raiseSource}, 'Class raise early-stop test', 'rss', 'T1', 'editorial', '2100-01-01')`;
+  const raiseId = await article("CLASS_RAISE_BAND", { sourceId: raiseSource });
+  const r1 = await analyzeArticle(raiseId);
+  assert.equal(r1!.output!.selected, true);
+  assert.equal(calls("CLASS_RAISE_BAND").filter((s) => s === "score").length, 1, "outside [T1-12, T1+12]: early-stopped after 1 vote");
+  const rVer = async () => (await sql<{ updated_at: Date }[]>`SELECT updated_at FROM sources WHERE id = ${raiseSource}`)[0]!.updated_at.toISOString();
+  await updateSource(raiseSource, { patch: { selection_class: CLASS }, version: await rVer(), reason: "test" }, "test");
+  const r2 = await analyzeArticle(raiseId);
+  assert.equal(calls("CLASS_RAISE_BAND").filter((s) => s === "score").length, 2, "reused vote-1 receipt and fetched only vote-2 under the higher class threshold");
+  assert.equal(r2!.output!.selected, true);
+
+  const created = await createSource({ id: `test-classed-new-${T}`, name: "Created with a class", kind: "rss", config: { feedUrl: `https://example.com/feed-${T}.xml` }, tier: "T1", selection_class: CLASS, owner_entity_id: "qwen" }, "test");
   assert.equal(created.created && created.source.selection_class, CLASS, "a new source can start with a class");
+  assert.equal(created.created && created.source.owner_entity_id, "qwen", "a new source can start with its owner entity");
+  await assert.rejects(updateSource(CLASSED_SOURCE, { patch: { owner_entity_id: "   " }, version: await version() }, "test"), "blank owner entity is rejected");
+});
+
+// Failure cases: a small edit's new scores take a published selection down over a point or two; the allowance
+// admits an article readers never had in 精选, or brings back one that already left.
+test("a published selection leaves only at 6 points or more under the threshold; any other article needs the threshold", async () => {
+  const revise = async (name: string, revision: number, scores: number[]) => {
+    scoreAnswers.CLEAR = [...scores];
+    const id = await article("CLEAR", { url: `https://example.com/standing-${name}-${T}`, title: `CLEAR ${name} ${T} edit ${revision}`, bodyText: `CLEAR ${name} edit ${revision}: ${LONG} (${T})` });
+    await processArticle(id);
+    assert.equal(scoreAnswers.CLEAR.length, 0, `${name}@${revision}: every vote that can change the outcome is asked for`);
+    return id;
+  };
+  // Grouping settles; the publication then follows the judgement.
+  const settle = async (id: string) => {
+    await sql`UPDATE articles SET grouping_status = 'complete', grouped_at = now(), selection_adds_value = true WHERE id = ${id}`;
+    await publishArticle(id);
+    return (await sql<{ selected: boolean; reason: string | null }[]>`SELECT selected, reason FROM publications WHERE article_id = ${id}`)[0]!;
+  };
+
+  const id = await revise("published", 1, [T1, T1]);
+  assert.equal((await settle(id)).selected, true);
+  await revise("published", 2, [T1 - 14, T1 + 3]);
+  assert.deepEqual({ ...(await settle(id)) }, { selected: true, reason: "理由 CLEAR" }, "5.5 under stays, written as a selected article, though the first vote alone is far below");
+  assert.equal((await analyzeArticle(id))!.output!.selected, true, "a repeated job reaches the same verdict");
+  await revise("published", 3, [T1, T1 - 12]);
+  assert.equal((await settle(id)).selected, false, "6 under leaves");
+  await revise("published", 4, [T1 - 1, T1 - 1]);
+  assert.equal((await settle(id)).selected, false, "once out, it needs the threshold again");
+
+  const unpublished = await revise("unpublished", 1, [T1, T1]);
+  await revise("unpublished", 2, [T1 - 1, T1 - 1]);
+  assert.equal((await row(unpublished)).selected, false, "a selection readers never saw gets no allowance");
 });
 
 test("analysing the same revision again reuses every paid answer", async () => {
@@ -394,7 +655,8 @@ test("SIGTERM during the final paid writing call still commits the complete anal
     bodyStatus: "ok", language: "en", via: "fetch", publishedAt: new Date(Date.now() - 60_000) });
   const jobId = await boss.send(queue, { articleId }, { singletonKey: articleId });
   const running = worker(queue);
-  await Promise.race([Promise.all([running.ready, active.writingAsked!.promise]), running.done.then(() => assert.fail("worker exited before writing"))]);
+  // Structure and writing start together and a stopping worker sends nothing new: both must have left before the signal.
+  await Promise.race([Promise.all([running.ready, active.structureAsked.promise, active.writingAsked!.promise]), running.done.then(() => assert.fail("worker exited before writing"))]);
   running.child.kill("SIGTERM"); await running.stopping;
   active.writingAnswer!.open(); await running.done;
   assert.deepEqual(active.calls.slice().sort(), ["prefilter", "score", "score", "structure", "understand"]);
@@ -402,13 +664,17 @@ test("SIGTERM during the final paid writing call still commits the complete anal
   assert.equal((await sql`SELECT processing_state FROM articles WHERE id=${articleId}`)[0]!.processing_state, "analyzed");
   const [analysis] = await sql`SELECT selected,score,receipt_ids FROM analyses WHERE article_id=${articleId}`;
   assert.equal(analysis!.selected, true); assert.equal(analysis!.score, SELECTING_SCORE); assert.equal(analysis!.receipt_ids.length, 5);
+  assert.equal((await sql`SELECT 1 FROM publications WHERE article_id=${articleId}`).length, 0, "brand-new editorial report defers initial publication to grouping (single publish)");
+  assert.equal((await sql`SELECT 1 FROM pgboss.job WHERE name=${QUEUES.group} AND data->>'articleId'=${articleId}`).length, 1, "grouping job is queued immediately after analysis");
+  await publishArticle(articleId);
   assert.deepEqual({ ...(await sql`SELECT selected, selection_candidate FROM publications WHERE article_id=${articleId}`)[0] },
     { selected: false, selection_candidate: true }, "saved analysis nominates a candidate while news identity is pending");
   assert.equal((await sql`SELECT 1 FROM receipts WHERE subject=${`article:${articleId}@1`} AND status='completed'`).length, 5);
 });
 
-for (const failScore of [false, true]) test(`SIGTERM during ${failScore ? "failed" : "successful"} first score drains slower structure and leaves a retryable job`, async () => {
+for (const failScore of [false, true]) test(`SIGTERM during ${failScore ? "failed" : "successful"} first score saves settled receipts and leaves a retryable job`, async () => {
   active = { calls: [], scoreAsked: gate(), structureAsked: gate(), scoreAnswer: gate(), structureAnswer: gate(), failScore };
+  active.structureAnswer.open();
   const queue = `test.analyze-stop-${T}-${failScore}`;
   const boss = await getBoss();
   // Isolate this real pg-boss worker from articles queued by the other invariant tests. No retry delay:
@@ -420,26 +686,22 @@ for (const failScore of [false, true]) test(`SIGTERM during ${failScore ? "faile
   await sql`UPDATE articles SET processing_attempts=2,processing_error='prior temporary failure',processing_queued_at=now() WHERE id=${articleId}`;
   const jobId = await boss.send(queue, { articleId }, { singletonKey: articleId });
   const first = worker(queue);
-  await Promise.race([Promise.all([first.ready, active.scoreAsked.promise, active.structureAsked.promise]), first.done.then(() => assert.fail("worker exited before both requests"))]);
+  await Promise.race([Promise.all([first.ready, active.scoreAsked.promise]), first.done.then(() => assert.fail("worker exited before score request"))]);
   first.child.kill("SIGTERM"); await first.stopping;
-  active.scoreAnswer.open();
-  await pollFor(async () => !!(await sql`SELECT 1 FROM receipts WHERE subject=${`article:${articleId}@1`} AND purpose='score_article' AND status IN ('received','failed')`)[0], "score receipt", 12_000);
-  assert.equal(first.child.exitCode, null, "the process stays alive while structure owns a paid response");
-  assert.equal((await sql`SELECT state FROM pgboss.job WHERE id=${jobId}`)[0]!.state, "active");
-  assert.deepEqual(active.calls.filter(s => s !== "prefilter").sort(), ["score", "structure"], "no second score or writing starts during shutdown");
-  active.structureAnswer.open(); await first.done;
+  active.scoreAnswer.open(); await first.done;
+  assert.deepEqual(active.calls.filter(s => s !== "prefilter"), ["score"], "no second score, structure or writing starts during shutdown");
   const [article] = await sql`SELECT processing_state,processing_attempts,processing_error FROM articles WHERE id=${articleId}`;
   assert.deepEqual({ ...article }, { processing_state: "new", processing_attempts: 2, processing_error: "prior temporary failure" });
   assert.equal((await sql`SELECT 1 FROM analyses WHERE article_id=${articleId}`).length, 0, "an interrupted chain commits no terminal judgement");
   assert.equal((await sql`SELECT 1 FROM publications WHERE article_id=${articleId}`).length, 0);
   const receipts = await sql`SELECT purpose,status FROM receipts WHERE subject=${`article:${articleId}@1`} ORDER BY purpose`;
-  assert.deepEqual(receipts.map(r => [r.purpose,r.status]), [["prefilter_article","received"],["score_article",failScore ? "failed" : "received"],["structure_article","received"]]);
+  assert.deepEqual(receipts.map(r => [r.purpose, r.status]), [["prefilter_article", "received"], ["score_article", failScore ? "failed" : "received"]]);
   assert.equal((await sql`SELECT state FROM pgboss.job WHERE id=${jobId}`)[0]!.state, "retry", "pg-boss owns restart recovery");
   const restarted = worker(queue); await restarted.ready;
   await pollFor(async () => (await sql`SELECT state FROM pgboss.job WHERE id=${jobId}`)[0]?.state === "completed", "completed retry", 12_000);
   restarted.child.kill("SIGTERM"); await restarted.done;
   assert.equal(active.calls.filter(s => s === "prefilter").length, 1);
-  assert.equal(active.calls.filter(s => s === "structure").length, 1, "the slow structure answer was saved and reused");
+  assert.equal(active.calls.filter(s => s === "structure").length, 1);
   assert.equal(active.calls.filter(s => s === "score").length, failScore ? 3 : 2, "two ordered successful scores, only a rejected request repeats");
   assert.equal(active.calls.filter(s => s === "understand").length, 1);
   const [result] = await sql`SELECT selected,score,receipt_ids FROM analyses WHERE article_id=${articleId}`;
@@ -447,7 +709,7 @@ for (const failScore of [false, true]) test(`SIGTERM during ${failScore ? "faile
   assert.equal((await sql`SELECT processing_attempts FROM articles WHERE id=${articleId}`)[0]!.processing_attempts, 0);
 });
 
-test("an unresolved current identity does not start a separate writing request", async () => {
+test("an unresolved current identity rejects without falling back to summarize or mending", async () => {
   const beforeLen = requests.length;
   const text = "BAD_STRUCT: We released Manus 2.0 on September 28. Today we explain Game Dev's editing workflow.";
   await assert.rejects(runAnalysis({ id: `identity-${tag()}`, revision: 1, title: "BAD_STRUCT Manus Game Dev", url: "https://example.org/news", author: null,
@@ -455,7 +717,9 @@ test("an unresolved current identity does not start a separate writing request",
     source: { name: "Fixture", kind: "rss", tier: "T1", firstParty: true } }));
   const seen = requests.slice(beforeLen).map((r) => r.step);
   assert.ok(seen.includes("structure"));
-  assert.equal(seen.filter((s) => s === "understand" || s === "summarize").length, 0);
+  // On the selected path structure and understand run in parallel; a structure failure still aborts
+  // before mend/summarize so no broken analysis is produced.
+  assert.equal(seen.filter((s) => s === "summarize" || s === "wording").length, 0);
 });
 
 const missingArticle = (changes: Partial<AnalyzeInputArticle> = {}): AnalyzeInputArticle => ({
@@ -572,6 +836,9 @@ test("a failed analysis commit rolls back its judgement and receipt completion; 
   const completed = await sql`SELECT id,status FROM receipts WHERE subject=${subject} ORDER BY id`;
   assert.deepEqual(completed.map(r => r.id), received.map(r => r.id));
   assert.ok(completed.every(r => r.status === "completed"));
+  assert.equal((await sql`SELECT 1 FROM publications WHERE article_id=${articleId}`).length, 0, "brand-new editorial report defers initial publication to grouping (single publish)");
+  assert.equal((await sql`SELECT 1 FROM pgboss.job WHERE name=${QUEUES.group} AND data->>'articleId'=${articleId}`).length, 1, "grouping job is queued immediately after analysis");
+  await publishArticle(articleId);
   assert.deepEqual({ ...(await sql`SELECT selected, selection_candidate FROM publications WHERE article_id=${articleId}`)[0] },
     { selected: false, selection_candidate: true }, "saved analysis nominates a candidate while news identity is pending");
 });

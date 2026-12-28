@@ -344,6 +344,16 @@ test("a source that declares its feed summary the body keeps a short one, in RSS
   assert.ok(alternate.candidates.every((c) => c.bodyStatus === "pending"), "an explicit body alternate also replaces long commit summaries");
 });
 
+test("a page built to hide markup or stall the cleaner is cleaned quickly and safely", () => {
+  // What a browser reads as inert text must not come out as live markup.
+  assert.equal(sanitizeBody('<p>a<![CDATA[><noscript>]]><img src="https://example.org/x.png"></noscript></p>'), "<p>a</p>");
+  assert.equal(sanitizeBody('<div><option><noscript></div><img src="https://example.org/x.png"></noscript></option></div><p>b</p>'), "<p>b</p>");
+  // Extreme nesting once held the process for most of a minute; the article before it stays.
+  const started = performance.now();
+  assert.match(sanitizeBody(`<p>Before.</p>${"<div>".repeat(60_000)}x`), /^<p>Before\.<\/p>/);
+  assert.ok(performance.now() - started < 5_000);
+});
+
 test("hidden page parts are dropped whole, and a news page's closing blocks are trimmed", () => {
   // microsoft.ai posts carry <template> blocks of base64 that became 330,000 characters of "body".
   const html = sanitizeBody(
@@ -574,6 +584,32 @@ test("a source's language is an Accept-Language value, refused by kinds that rea
   for (const kind of ["x_search", "mp_account", "external"] as const) assert.deepEqual(unsupportedConfig(kind, { acceptLanguage: "en" }), ["acceptLanguage"], kind);
 });
 
+test("module-declared sourceUse configKeys are accepted and validated across source kinds", async () => {
+  const { defineServerModule, installModules, serverModules } = await import("@aihot/backend/modules");
+  const prev = serverModules();
+  try {
+    installModules([
+      defineServerModule({
+        name: "test-source-cfg",
+        sourceUses: {
+          demo: {
+            label: "测试",
+            configKeys: {
+              demoPolicy: (v) => Boolean(v && typeof v === "object" && (v as { role?: unknown }).role === "corroboration_only"),
+            },
+          },
+        },
+      }),
+    ]);
+    for (const kind of ["rss", "x_search", "web_list", "json_list", "mp_account"] as const) {
+      assert.deepEqual(unsupportedConfig(kind, { demoPolicy: { role: "corroboration_only" } }), [], kind);
+      assert.deepEqual(unsupportedConfig(kind, { demoPolicy: { role: "invalid" } }), ["demoPolicy"], kind);
+    }
+  } finally {
+    installModules(prev);
+  }
+});
+
 const mdSource = source({ url: "https://publisher.example/blog", allowUrlPrefixes: ["https://publisher.example/blog/"] });
 const readRepeated = (labels: string[]) => fromMarkdown(labels.map(label => `[${label}](https://publisher.example/blog/new-release)`).join("\n\n"), "https://publisher.example", mdSource);
 
@@ -639,6 +675,6 @@ test("single-source backend helpers agree on body fetching, Jina prefixes, X sno
 
   assert.deepEqual(
     [...ANALYSIS_PURPOSES].sort(),
-    ["mend_wording", "prefilter_article", "score_article", "structure_article", "summarize_article", "understand_article"],
+    ["mend_figures", "mend_wording", "prefilter_article", "score_article", "structure_article", "structure_summarize_article", "summarize_article", "understand_article"],
   );
 });

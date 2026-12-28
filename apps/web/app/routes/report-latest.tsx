@@ -1,29 +1,30 @@
 import { useLoaderData } from "react-router";
 import type { Route } from "./+types/report-latest";
 import { REPORT_NAMES, REPORT_NAMES_EN, reportDateLabel, reportDateLabelEn, type ReportLatestPage } from "@aihot/contracts/reports";
-import { REPORTS, SEO_TITLES, SITE, subjectAfter, withSubject } from "@aihot/site";
-import { ENGLISH } from "@aihot/contracts/english";
+import { EDITION_WHEN, SEO_TITLES, SITE, subjectAfter, withSubject } from "@aihot/site";
+import { ENGLISH, WAITING_ENGLISH_SECONDS } from "@aihot/contracts/english";
 import { cachedPage, loadOr404, pagePathname } from "../lib/api.server";
 import { pageReuse } from "../lib/page-reuse";
-import { breadcrumbLd, pageMeta, reportDescription, reportLd, titled } from "../lib/seo";
+import { breadcrumbLd, pageMeta, reportDescription, reportHubLd, titled } from "../lib/seo";
 import { beijingDate } from "@aihot/contracts/time";
 import { EmptyState } from "../components/ui/Page";
 import { ReportLayout } from "../features/report/ReportLayout";
 import { ReportPaper, reportOutline } from "../features/report/ReportPaper";
-import { KIND_PATH, archiveGroups, feedLink, kindFromPath } from "../features/report/format";
+import { KIND_PATH, archiveGroups, feedLink, kindFromPath, reportScreen, trimReportForLoader } from "../features/report/format";
 import type { Screen } from "../components/shell/screens";
-import { apiIn, L, localeOf, translator, useLocale, useT } from "../lib/i18n";
+import { apiIn, localeOf, translator, useLocale, useT } from "../lib/i18n";
 
-// One module serves 日报, 周报 and 月报: a back button names the one it leads to.
-export const handle: Screen = { tab: "daily", name: (path) => L(REPORT_NAMES[kindFromPath(path)], REPORT_NAMES_EN[kindFromPath(path)]) };
+export const handle: Screen = reportScreen;
 export { pageHeaders as headers } from "../lib/api.server";
 export const { clientLoader, shouldRevalidate } = pageReuse<typeof loader>();
 
 export async function loader({ request }: Route.LoaderArgs) {
   const upstream = new Headers();
-  const kind = kindFromPath(pagePathname(request));
-  const { index, report } = await loadOr404<ReportLatestPage>(apiIn(`/reports/${kind}/latest-page`, localeOf(pagePathname(request))), { responseHeaders: upstream, signal: request.signal });
-  return cachedPage(600, { kind, report, index, today: beijingDate(Date.now()) }, upstream);
+  const pathname = pagePathname(request);
+  const kind = kindFromPath(pathname);
+  const { index, report } = await loadOr404<ReportLatestPage>(apiIn(`/reports/${kind}/latest-page`, localeOf(pathname)), { responseHeaders: upstream, signal: request.signal });
+  const ttl = report?.enIndexable === false ? Math.min(600, WAITING_ENGLISH_SECONDS) : 600;
+  return cachedPage(ttl, { kind, report: report ? trimReportForLoader(report) : null, index, today: beijingDate(Date.now()) }, upstream);
 }
 
 export function meta({ loaderData, location }: Route.MetaArgs) {
@@ -33,19 +34,28 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
   const name = t(withSubject(REPORT_NAMES[kind]), withSubject(REPORT_NAMES_EN[kind]));
   if (!loaderData) return [{ title: titled(name) }];
   const report = loaderData.report;
-  // What this issue says, so a search result shows today's date and news rather than what the page is.
-  const description = (report && reportDescription(report, locale)) ?? t(`${REPORTS.descriptions[kind]}。`, `${ENGLISH?.reports.descriptions[kind] ?? REPORTS.descriptions[kind]}.`);
+  // A permanent entry also tells readers when to come back. The issue itself leads with its headlines.
+  const schedule = t(
+    `${SITE.name} ${name}（北京时间${EDITION_WHEN[kind]} 出刊）。`,
+    `${SITE.name}'s ${name} is published ${(ENGLISH?.editionWhen ?? EDITION_WHEN)[kind]}.`,
+  );
+  const summary = report && reportDescription(report, locale);
+  const description = summary ? `${schedule}${t("", " ")}${summary}` : schedule;
   // One address however it was written (/daily/, a different case): the router matches them all.
   const path = KIND_PATH[kind];
+  const title = report ? t(SEO_TITLES.latestReport(kind, reportDateLabel(kind, report.key)), (ENGLISH?.seoTitles ?? SEO_TITLES).latestReport(kind, reportDateLabelEn(kind, report.key))) : name;
   return [...pageMeta({
     locale,
-    title: report ? t(SEO_TITLES.latestReport(kind, reportDateLabel(kind, report.key)), (ENGLISH?.seoTitles ?? SEO_TITLES).latestReport(kind, reportDateLabelEn(kind, report.key))) : name,
+    title,
     description,
     path,
+    markdown: `/api/v1/agent/${kind}`,
+    markdownEn: `/api/v1/agent/${kind}?lang=en`,
     image: `/og/pages/${kind}.png`,
-    // The latest issue, described at this page's own address (its canonical).
+    enIndexable: report?.enIndexable,
+    // Keep the dated issue as the sole NewsArticle canonical; the latest hub is a CollectionPage pointing to it.
     jsonLd: [
-      ...(report ? [reportLd(report, path, description, locale)] : []),
+      ...(report ? [reportHubLd(report, path, title, description, locale)] : []),
       breadcrumbLd([{ name: SITE.name, path: "/" }, { name, path }], locale),
     ],
   }), feedLink(kind, locale)];

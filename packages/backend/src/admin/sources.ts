@@ -11,7 +11,7 @@ import { sql, type Db } from "../db.ts";
 import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { republishKey, requestRepublish } from "../jobs/publication.ts";
 import { normalizeUrl } from "../lib/url.ts";
-import { serverModules } from "../modules.ts";
+import { emit, serverModules } from "../modules.ts";
 import { JINA_PREFIX, stripJinaPrefix } from "../providers/jina.ts";
 import { fetchJsonList } from "../sources/json-list.ts";
 import { fetchRss } from "../sources/rss.ts";
@@ -130,7 +130,7 @@ const EDITABLE = z
     selection_class: SelectionClass,
     participation_mode: z.enum(["editorial", "hot_signal", "isolated"]),
     signal_group_id: z.string().max(120).nullable(),
-    owner_entity_id: z.string().max(120).nullable(),
+    owner_entity_id: z.string().trim().min(1).max(120).nullable(),
     site_fulltext: z.boolean(),
     syndicate_fulltext: z.boolean(),
     tags: z.array(z.string().max(60)).max(30),
@@ -217,6 +217,9 @@ async function saveSource(id: string, patch: z.infer<typeof EDITABLE>, input: { 
     if (publisherChanged || keys.some((k) => PUBLICATION_FIELDS.includes(k) && JSON.stringify(before[k]) !== JSON.stringify(patch[k]))) {
       await requestRepublish(tx, id, actor);
     }
+    if (before.participation_mode === "editorial" && patch.participation_mode && patch.participation_mode !== "editorial") {
+      await emit("sourceLeftEditorial", { sourceId: id }, tx);
+    }
     return after;
   });
 }
@@ -243,6 +246,7 @@ const CreateSchema = z
     tier: z.enum(["T1", "T1_5", "T2", "EXCLUDE_MP"]).default("T2"),
     selection_class: SelectionClass.default(null),
     participation_mode: z.enum(["editorial", "hot_signal", "isolated"]).default("editorial"),
+    owner_entity_id: z.string().trim().min(1).max(120).nullable().default(null),
     interval_minutes: z.number().int().min(1).max(1440).optional(),
     tags: z.array(z.string()).default([]),
     uses: SourceUses.default([]),
@@ -288,8 +292,8 @@ export async function createSource(input: unknown, actor: string): Promise<Befor
     const dup = await findDuplicateSource(s.kind, s.config, undefined, tx);
     if (dup) return { created: false as const, duplicate: dup };
     const [row] = await tx<BeforeJson<AdminSource>[]>`
-    INSERT INTO sources (id, name, kind, config, tier, selection_class, participation_mode, uses, interval_minutes, tags, site_fulltext, syndicate_fulltext, next_fetch_at)
-    VALUES (${s.id}, ${s.name}, ${s.kind}, ${tx.json(s.config as never)}, ${s.tier}, ${s.selection_class}, ${s.participation_mode}, ${s.uses}, ${s.interval_minutes}, ${s.tags},
+    INSERT INTO sources (id, name, kind, config, tier, selection_class, participation_mode, owner_entity_id, uses, interval_minutes, tags, site_fulltext, syndicate_fulltext, next_fetch_at)
+    VALUES (${s.id}, ${s.name}, ${s.kind}, ${tx.json(s.config as never)}, ${s.tier}, ${s.selection_class}, ${s.participation_mode}, ${s.owner_entity_id}, ${s.uses}, ${s.interval_minutes}, ${s.tags},
             ${s.site_fulltext}, ${s.syndicate_fulltext}, now())
     ON CONFLICT (id) DO NOTHING RETURNING *`;
     if (!row) throw new Conflict(`信源 ID ${s.id} 已存在`);
@@ -311,10 +315,8 @@ export async function fetchNow(id: string, actor: string) {
     await audit(actor, "source.fetch", `source:${id}`, null, null, await own(s));
     return { jobId: null };
   }
-  const jobId =
-    s.kind === "mp_account"
-      ? await enqueue(QUEUES.mpCheck, { sourceId: id, reason: "manual" }, { singletonKey: `mp:${id}` })
-      : await enqueue(QUEUES.fetchSource, { sourceId: id, force: true }, { singletonKey: `manual:${id}` });
+  if (s.kind === "mp_account") return { jobId: null };
+  const jobId = await enqueue(QUEUES.fetchSource, { sourceId: id, force: true }, { singletonKey: `manual:${id}` });
   await audit(actor, "source.fetch", `source:${id}`, null, null, { jobId });
   return { jobId };
 }

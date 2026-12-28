@@ -109,7 +109,6 @@ export function McpPanel(props: AgentPanelProps) {
             body: (
               <Bullets items={[
                 t("先确认地址完整、客户端支持远程 Streamable HTTP；缺少新工具时，刷新工具列表或重新连接。", "First check that the URL is complete and that your client supports remote Streamable HTTP. If new tools are missing, refresh the tool list or reconnect."),
-                ...shownIn(locale, AGENT_PARTS.flatMap((a) => a.mcpTroubles ?? []), (x) => x).map((x) => t(x)),
                 t("服务不需要登录；客户端问起 OAuth 或 API Key，选“无”即可。", `No sign-in is needed. If your client asks for OAuth or an API key, choose "None".`),
                 t("收到 429 就按提示等一会儿，不要并发重试。", "If you get a 429 (too many requests), wait the time shown before trying again—don't retry in parallel."),
                 t(<>还连不上：把客户端名称、版本和报错写到<Link viewTransition to="/feedback" className={link}>反馈页</Link>。</>, <>Still stuck? Send your client's name, version and the error via the <Link viewTransition to="/feedback" className={link}>feedback page</Link>.</>),
@@ -125,7 +124,7 @@ export function McpPanel(props: AgentPanelProps) {
 /** One report's entries, as the feed descriptions name them: "大事" / "top stories". */
 const ENTRIES_EN = ENGLISH?.reports.entry.many ?? REPORTS.entry.noun;
 
-const FEEDS = [
+export const FEEDS = [
   { name: L("精选摘要", "Top Picks · Summaries"), badge: L("推荐", "Recommended"), path: "/feed.xml", desc: L("最新 50 条精选，带标题、摘要、站内阅读和原文链接。", "The latest top picks (up to 50), each with its headline, summary, and links to the reading page and the original. A pick appears once it is in English.") },
   { name: L("精选全文", "Top Picks · Full Text"), path: "/feed/full.xml", desc: L("同样的 50 条；允许转载的来源直接附全文，其余仍是摘要。", "The same picks, with the original full text where the source allows republishing (not for sources written in Chinese) and the summary otherwise.") },
   { name: L("全部动态", `All ${SITE.subject} News`), path: "/feed/all.xml", desc: L("最近 7 天的公开动态，按原文发布时间倒序。", "Everything public from the last 7 days, newest first by original publish time, once it is in English.") },

@@ -4,11 +4,13 @@
 import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
 import { cachedByKey } from "../lib/cache.ts";
 import { sql } from "../db.ts";
-import { evidenceCondition, listedCondition } from "./scope.ts";
+import { pickRepresentative, REPRESENTATIVE_COLUMNS, type RepresentativeIdentity } from "./representative.ts";
+import { compositeCondition, evidenceCondition, listedCondition, storyReportCondition } from "./scope.ts";
 import { digestInputsHashMatches, digestReports } from "./story-evidence.ts";
 
 export interface StoryText {
   digest: string | null;
+  digestPublishedAt: Date | null;
   digestUpdatedAt: Date | null;
   /** A saved event summary still supported verbatim by a current public report. */
   summary: string | null;
@@ -37,8 +39,9 @@ registerLocalCacheInvalidator((scope) => {
 
 async function readTexts(storyIds: number[], now: Date): Promise<Map<number, StoryText>> {
   if (storyIds.length === 0) return new Map();
-  const rows = await sql<{ id: number; digest: string | null; digest_updated_at: Date | null; digest_version: number | null; article_ids: string[] | null; inputs_hash: string | null; current: boolean; summary: string | null; latest_id: string | null; latest_title: string; latest_at: Date }[]>`
+  const rows = await sql<{ id: number; digest: string | null; digest_updated_at: Date | null; first_digest_at: Date | null; digest_version: number | null; article_ids: string[] | null; inputs_hash: string | null; current: boolean; summary: string | null; latest_id: string | null; latest_title: string; latest_at: Date }[]>`
     SELECT st.id, st.digest, st.digest_updated_at, st.digest_version, saved.article_ids, saved.inputs_hash,
+      (SELECT created_at FROM story_digests WHERE story_id = st.id ORDER BY version LIMIT 1) AS first_digest_at,
       CASE WHEN EXISTS (
         SELECT 1 FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
         WHERE f.story_id = st.id AND p.summary = st.summary AND ${evidenceCondition()} AND ${listedCondition(now)}
@@ -69,9 +72,56 @@ async function readTexts(storyIds: number[], now: Date): Promise<Map<number, Sto
       && digestInputsHashMatches((byStory.get(Number(r.id)) ?? []).filter((p) => saved.has(p.id)), r.inputs_hash, r.digest_version);
     return [Number(r.id), {
       digest: current ? r.digest : null,
+      digestPublishedAt: current ? r.first_digest_at : null,
       digestUpdatedAt: current ? r.digest_updated_at : null,
       summary: r.summary,
       latest: r.latest_id ? { id: r.latest_id, title: r.latest_title, at: r.latest_at } : null,
     }];
   }));
+}
+
+/**
+ * For stories without a current digest or summary, resolves the fallback excerpt summary
+ * (first development's representative report summary) matching loadStoryDetail/storyHeading.
+ */
+export async function storyOriginSummaries(storyIds: number[], now = new Date()): Promise<Map<number, string>> {
+  if (storyIds.length === 0) return new Map();
+  type Row = RepresentativeIdentity & {
+    story_id: number;
+    fact_id: number;
+    id: string;
+    summary: string | null;
+    selected: boolean;
+    body_mode: "full" | "summary";
+    score: number | null;
+    timeline_at: Date;
+    at: Date;
+    role: string;
+  };
+  const rows = await sql<Row[]>`
+    SELECT DISTINCT ON (f.story_id, p.article_id) f.story_id, f.id AS fact_id, p.article_id AS id, p.summary, p.selected,
+      p.body_mode, p.score, p.timeline_at, coalesce(p.published_at, p.discovered_at) AS at,
+      CASE WHEN ${compositeCondition()} THEN 'mention' ELSE fa.role END AS role, ${REPRESENTATIVE_COLUMNS}
+    FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
+    JOIN sources s ON s.id = p.source_id
+    WHERE f.story_id = ANY(${storyIds}::bigint[]) AND ${storyReportCondition(now)}
+    ORDER BY f.story_id, p.article_id, (fa.role = 'primary') DESC, (fa.role <> 'mention') DESC, f.id`;
+  const byStory = Map.groupBy(rows.filter((r) => r.role !== "mention"), (r) => Number(r.story_id));
+  const out = new Map<number, string>();
+  for (const [storyId, reports] of byStory) {
+    const byFact = Map.groupBy(reports, (r) => Number(r.fact_id));
+    let earliestAt = Infinity;
+    let originSummary: string | null = null;
+    for (const members of byFact.values()) {
+      const first = members.reduce((m, r) => (r.at < m ? r.at : m), members[0]!.at).getTime();
+      if (first <= earliestAt) {
+        const selected = members.filter((r) => r.selected);
+        const rep = pickRepresentative(selected.length ? selected : members);
+        earliestAt = first;
+        originSummary = rep.summary;
+      }
+    }
+    if (originSummary) out.set(storyId, originSummary);
+  }
+  return out;
 }

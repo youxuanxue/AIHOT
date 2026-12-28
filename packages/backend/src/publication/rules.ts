@@ -83,6 +83,24 @@ export function hasItemPage(p: { visibility: string; sourceMode: string }): bool
   return p.visibility !== "withdrawn" && p.sourceMode === "editorial";
 }
 
+/**
+ * Whether an article without a public page (`!hasItemPage`) is a confirmed withdrawal or isolated source
+ * (HTTP 410 Gone) rather than hot_signal material or an unanalysed editorial item awaiting first review
+ * (HTTP 404 Not Found).
+ */
+export function isConfirmedWithdrawnItem(p: {
+  visibility: string;
+  sourceMode: string;
+  analysisId: number | null;
+  hasWithdrawnOverride: boolean;
+  title: string;
+}): boolean {
+  if (p.sourceMode === "isolated") return true;
+  if (p.sourceMode !== "editorial") return false;
+  if (p.visibility !== "withdrawn") return false;
+  return p.analysisId !== null || p.hasWithdrawnOverride || p.title.trim().length > 0;
+}
+
 /** Selected: pool eligible, judged selected, and the source tier may enter the selection. */
 export function isSelectable(eligible: boolean, judgedSelected: boolean | null, tier: string): boolean {
   return eligible && judgedSelected === true && tier !== "EXCLUDE_MP";
@@ -116,14 +134,18 @@ export function isAwaitingReview(input: { participationMode: string; revision: n
     && (input.analysisRevision == null || input.analysisRevision < input.revision);
 }
 
-/** Whether an article's original text and media are withheld by pending review, override, analysis verdict, or prior publication state. */
+/** Whether an article's original text and media are withheld by pending review, unreviewed summary-only X scope, override, analysis verdict, or prior publication state. */
 export function isOriginalSuppressed(input: {
   awaitingReview: boolean;
+  channel?: "x" | "news";
   override?: { fields?: Record<string, unknown> } | null;
   analysis?: { output?: Record<string, any> | null } | null;
   publishedSuppressOriginal?: boolean;
 }): boolean {
   if (input.awaitingReview) return true;
+  // Low-score X posts skip vision and >36K middle-chunk checks; a persisted suppressOriginal=false
+  // override from an earlier revision must never expose unreviewed post text or media.
+  if (input.channel === "x" && input.analysis?.output?.summaryOnly === true) return true;
   const ov = input.override?.fields?.suppressOriginal;
   if (typeof ov === "boolean") return ov;
   if (input.analysis) return input.analysis.output?.suppressOriginal === true;

@@ -36,7 +36,14 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
   const path = listPath("/", loaderData ? filterParams(loaderData.filters) : {});
   const titles = loaderData?.data.cards.map((c) => c.item.title) ?? [];
   const jsonLd = path === "/" ? [...siteLd(locale), itemListLd("/", t("精选", "Top Picks"), titles, locale)] : undefined;
-  const tags = pageMeta({ locale, path, noindex: hasFeedFilters(loaderData?.filters), jsonLd });
+  const tags = pageMeta({
+    locale,
+    path,
+    markdown: path === "/" ? "/api/v1/agent/latest" : undefined,
+    markdownEn: path === "/" ? "/api/v1/agent/latest?lang=en" : undefined,
+    noindex: hasFeedFilters(loaderData?.filters),
+    jsonLd,
+  });
   // Webmaster platforms look for their verification tag on the (Chinese) home page only.
   if (path !== "/" || locale === "en") return tags;
   return [...tags, ...Object.entries(SITE.siteVerification).map(([name, content]) => ({ name, content }))];

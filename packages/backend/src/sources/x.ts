@@ -11,7 +11,7 @@ import { sha256 } from "../lib/ids.ts";
 import { isXVideoUrl } from "../lib/video-url.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
 import { xHandle } from "./account.ts";
-import { readsWhole } from "./uses.ts";
+import { wantsUnfilteredX } from "./uses.ts";
 
 function avatar(url: string | undefined): string | null {
   // Larger avatar than the default 48px thumbnail.
@@ -218,6 +218,13 @@ const MAX_BACKLOG = 5;
  * the site's archive window anyway, and every further page buys posts that are already stored.
  */
 const MAX_BACKLOG_AGE_MS = 3 * 86_400_000;
+/**
+ * How long a run keeps starting requests. During an outage every page can need all its tries, and the run
+ * must end before its job expires (ten minutes for one account's own search, jobs/queue.ts), or the same
+ * search would be started again beside it. This leaves room for a wait while the search is out, one last slow
+ * request (a minute each) and the writes.
+ */
+const MAX_READ_MS = 7 * 60_000;
 /** Twitter/X Snowflake epoch (2010-11-04T01:42:54.657Z). */
 export const X_SNOWFLAKE_EPOCH_MS = 1288834974657;
 const X_SNOWFLAKE_EPOCH = BigInt(X_SNOWFLAKE_EPOCH_MS);
@@ -257,11 +264,15 @@ export interface XRead {
   /** Stretches still to read, oldest first (kept in the source cursor). */
   backlog: XBacklog[];
   pages: number;
-  /** The new-post search stopped at the page limit; the rest joined the backlog. */
+  /** The new-post search stopped at the page or time limit, or on a failed page; the rest joined the backlog. */
   truncated: boolean;
   backlogPages: number;
   /** Stretches given up (too many, too old, or the provider refused to continue one): posts in them may be missing. */
   dropped: number;
+  /** When the newest page was answered: posts that reached the search during the later pages are not among those read. */
+  readAt: number;
+  /** The failure that ended the read early, what was read before it being kept. */
+  stoppedBy: unknown;
 }
 
 export interface XFetch extends Omit<XRead, "tweets"> {
@@ -296,8 +307,9 @@ export async function readXSearch(base: string, opts: { lastId: string | null; m
     })
     .map((b) => ({ ...b }));
   const window = windowKey();
+  const deadline = now + MAX_READ_MS;
   const search = (query: string, cursor: string | null) =>
-    searchTweets(query, { purpose: "source_fetch", subject: opts.subject, window, type: opts.type ?? "Latest", cursor });
+    searchTweets(query, { purpose: "source_fetch", subject: opts.subject, window, type: opts.type ?? "Latest", cursor, deadline });
   const all: SdTweet[] = [];
   const receiptIds = new Set<number>();
   const query = [base, lastId ? `since_id:${lastId}` : null, maxId ? `max_id:${maxId}` : null].filter(Boolean).join(" ");
@@ -305,6 +317,8 @@ export async function readXSearch(base: string, opts: { lastId: string | null; m
   let cursor: string | null = null;
   let pages = 0;
   let truncated = false;
+  let readAt = now;
+  let stoppedBy: unknown = null;
   for (; !emptyWindow;) {
     let res: Awaited<ReturnType<typeof search>>;
     try {
@@ -313,14 +327,17 @@ export async function readXSearch(base: string, opts: { lastId: string | null; m
       // A later page failing keeps the pages already read; the search goes on from there next run.
       if (!cursor) throw error;
       truncated = true;
+      stoppedBy = error;
       backlog.push({ query, next: cursor, at: new Date().toISOString() });
       break;
     }
+    // An answer saved by an earlier try can be as old as its receipt window.
+    if (!pages) readAt = res.reused ? receiptWindowStart(now) : Date.now();
     pages += 1;
     receiptIds.add(res.receiptId);
     all.push(...res.tweets);
     if (!lastId || !res.nextCursor || res.tweets.length === 0) break;
-    if (pages >= MAX_PAGES) {
+    if (pages >= MAX_PAGES || Date.now() >= deadline) {
       truncated = true;
       backlog.push({ query, next: res.nextCursor, at: new Date().toISOString() });
       break;
@@ -328,14 +345,15 @@ export async function readXSearch(base: string, opts: { lastId: string | null; m
     cursor = res.nextCursor;
   }
 
-  // Older stretches, oldest first. Budget, account or passing trouble leaves them for the next run; a
-  // position the provider refuses as a bad request (an expired cursor) is given up.
+  // Older stretches, oldest first; none once a page above has failed, which already took all its tries. Budget,
+  // account or passing trouble leaves them for the next run; a position the provider refuses as a bad request (an
+  // expired cursor) is given up.
   while (backlog.length > MAX_BACKLOG) {
     backlog.shift();
     dropped += 1;
   }
   let backlogPages = 0;
-  while (backlog.length > 0 && backlogPages < MAX_BACKLOG_PAGES) {
+  while (!stoppedBy && backlog.length > 0 && backlogPages < MAX_BACKLOG_PAGES && Date.now() < deadline) {
     const stretch = backlog[0]!;
     let res: Awaited<ReturnType<typeof search>>;
     try {
@@ -346,6 +364,7 @@ export async function readXSearch(base: string, opts: { lastId: string | null; m
         dropped += 1;
         continue;
       }
+      stoppedBy = error;
       break;
     }
     backlogPages += 1;
@@ -358,7 +377,7 @@ export async function readXSearch(base: string, opts: { lastId: string | null; m
   const seen = new Set<string>();
   const tweets = all.filter((t) => !t.retweeted_status && !seen.has(t.id_str) && !!seen.add(t.id_str));
   const newestId = tweets.reduce<string | null>((m, t) => (m === null || BigInt(t.id_str) > BigInt(m) ? t.id_str : m), lastId);
-  return { tweets, receiptIds: [...receiptIds], lastId: newestId, backlog, pages, truncated, backlogPages, dropped };
+  return { tweets, receiptIds: [...receiptIds], lastId: newestId, backlog, pages, truncated, backlogPages, dropped, readAt, stoppedBy };
 }
 
 /**
@@ -390,16 +409,23 @@ const SHARD_QUERY_MAX = 470;
 const DELAYED_SHARD_QUERY_MAX = 442;
 const SHARD_MAX_ACCOUNTS = 24;
 /**
- * Minimum likes and maturity delay for pure hot-signal X shards (not editorial and not used by any
- * module). Waiting an hour lets posts settle past X's search index lag (eliminating ten-minute
- * overlap duplicates) and accumulate likes before server-side filtering drops low-engagement noise.
+ * Minimum likes and maturity delay for engagement-filtered hot-signal X shards. Waiting an hour lets
+ * posts settle past X's search index lag (eliminating ten-minute overlap duplicates) and accumulate
+ * likes before server-side filtering drops low-engagement noise.
  */
 export const HOT_SIGNAL_MIN_FAVES = 5;
 export const HOT_SIGNAL_DELAY_MS = 60 * 60_000;
+const OFFICIAL_TIERS = new Set(["T1", "T1_5"]);
 
-/** Pure hot-signal X source: contributes only heat signals, with no editorial or module readers. */
-export function signalFilteredX(s: Pick<SourceRow, "participation_mode"> & { uses?: readonly string[] }): boolean {
-  return s.participation_mode === "hot_signal" && !readsWhole({ participation_mode: s.participation_mode, uses: s.uses ?? [] });
+/**
+ * Hot-signal X source eligible for delayed, engagement-filtered shards (`min_faves:5`, 60m delay):
+ * stays filtered even when modules also read it, unless it is an official account (`T1`/`T1_5`) or
+ * one of its uses explicitly asks for unfiltered real-time X reads (`unfilteredX`).
+ */
+export function signalFilteredX(s: Pick<SourceRow, "participation_mode"> & { tier?: string | null; uses?: readonly string[] }): boolean {
+  if (s.participation_mode !== "hot_signal") return false;
+  if (s.tier && OFFICIAL_TIERS.has(s.tier)) return false;
+  return !wantsUnfilteredX(s.uses ?? []);
 }
 
 /** The account a source reads, when it can share a search: a plain query and a watermark already set. */
@@ -434,19 +460,23 @@ export interface XShard {
 
 /**
  * Accounts that can share a search, per participation mode, reply policy (plain posts vs. verified
- * publishers with self-threads), and engagement filter (pure hot-signal vs. full-fidelity), in a
+ * publishers with self-threads), and engagement filter (filtered hot-signal vs. full-fidelity), in a
  * stable order (by source id) and packed into queries under the length limit. Separating these
- * policies avoids nested OR filter clauses, protects sources used by modules from engagement
- * filtering, and leaves room for `max_id` on delayed hot-signal shards.
+ * policies avoids nested OR filter clauses, keeps official (`T1`/`T1_5`) and unfiltered-use accounts
+ * out of engagement filtering, and leaves room for `max_id` on delayed hot-signal shards.
  */
-export function planXShards(sources: Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode"> & { uses?: readonly string[] }>): XShard[] {
+export function planXShards(sources: Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode"> & { tier?: string | null; uses?: readonly string[]; interval_minutes?: number | null }>): XShard[] {
   const byGroup = new Map<string, { mode: string; selfThread: boolean; minFaves: number; list: Array<{ id: string; handle: string }> }>();
   for (const s of sources) {
     const handle = shardHandle(s);
     if (!handle) continue;
     const selfThread = !!selfThreadHandle(s);
     const minFaves = signalFilteredX(s) ? HOT_SIGNAL_MIN_FAVES : 0;
-    const groupKey = `${s.participation_mode}:${selfThread ? "1" : "0"}:${minFaves}`;
+    // Partition 30-day dormant daily accounts (>= 1440m) out of active shards so active accounts never wake them early,
+    // except while an account still carries an unread xBacklog from its prior active shard (drain first, then isolate).
+    const hasBacklog = Array.isArray(s.cursor?.xBacklog) && s.cursor.xBacklog.length > 0;
+    const dormant = !hasBacklog && (s.interval_minutes ?? 0) >= 1440;
+    const groupKey = `${s.participation_mode}:${selfThread ? "1" : "0"}:${minFaves}:${dormant ? "1" : "0"}`;
     const group = byGroup.get(groupKey) ?? { mode: s.participation_mode, selfThread, minFaves, list: [] };
     group.list.push({ id: s.id, handle });
     byGroup.set(groupKey, group);

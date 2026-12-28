@@ -13,7 +13,7 @@ import { EDITION_WHEN, REPORTS, SITE, subjectAfter } from "@aihot/site";
 import { config } from "../config.ts";
 import { sql } from "../db.ts";
 import { escapeXml } from "../lib/text.ts";
-import { proxyBodyImages } from "../media/imgproxy.ts";
+import { filterCover, filterMediaItems, LONGEST_CACHE_SECONDS, proxyBodyImages, stripBodyImages } from "../media/imgproxy.ts";
 import { withCover, type Cover } from "../content/cover.ts";
 import { feedIssues, type FeedIssue } from "./reports.ts";
 import { textToHtml } from "../content/sanitize.ts";
@@ -121,13 +121,13 @@ ${items.join("\n")}
 `;
 }
 
-type FeedRow = Pick<ItemRow, "id" | "title" | "summary" | "url" | "category" | "published_at" | "source_name"> &
-  Partial<Pick<ItemRow, "channel" | "x_post" | "x_article" | "zh_text" | "quoted_zh" | "language"> & {
+type FeedRow = Pick<ItemRow, "id" | "title" | "summary" | "url" | "category" | "published_at" | "source_name"> & { selected: boolean } &
+  Partial<Pick<ItemRow, "channel" | "x_post" | "x_article" | "zh_text" | "quoted_zh" | "language" | "stripped_images"> & {
     syndicate: boolean; body_text: string | null; body_html: string | null; cover: Cover | null; tr_html: string | null; tr_complete: boolean | null;
   }>;
 
-/** Readers keep feed items for days: body images in full RSS are signed for a week, not a day. */
-const FEED_IMAGE_SECONDS = 7 * 86400;
+/** Align full RSS body image signatures with the 30-day web window so RSS and web share one edge cache entry. */
+const FEED_IMAGE_SECONDS = LONGEST_CACHE_SECONDS;
 
 /**
  * The body a full feed carries, in Chinese when the page has it: an X post's translation (with the post
@@ -138,7 +138,7 @@ const FEED_IMAGE_SECONDS = 7 * 86400;
 function fullContent(r: FeedRow, aihot: string, lang: FeedLanguage): string | null {
   const en = lang === "en";
   let html: string | null = null;
-  const x = r.channel === "x" ? xView({ x_post: r.x_post ?? null, x_article: r.x_article ?? null, zh_text: r.zh_text ?? null, quoted_zh: r.quoted_zh ?? null }) : null;
+  const x = r.channel === "x" ? xView({ x_post: r.x_post ?? null, x_article: r.x_article ?? null, zh_text: r.zh_text ?? null, quoted_zh: r.quoted_zh ?? null, stripped_images: r.stripped_images }) : null;
   if (x) {
     // A long X Article as its page shows it (after what the post says besides its link), in Chinese when
     // its translation is complete, as an article's body is.
@@ -150,7 +150,7 @@ function fullContent(r: FeedRow, aihot: string, lang: FeedLanguage): string | nu
       const quoted = en ? x.quoted.text : x.quoted.translation ?? x.quoted.text;
       html += `<blockquote><p>${en ? "Quoting" : "引用"} @${escapeXml(x.quoted.handle)}${en ? ":" : "："}</p>${textToHtml(quoted)}${x.quoted.url ? `<p><a href="${escapeXml(x.quoted.url)}">${escapeXml(x.quoted.url)}</a></p>` : ""}</blockquote>`;
     }
-    for (const media of r.x_post?.media ?? []) {
+    for (const media of filterMediaItems(r.x_post?.media, r.stripped_images)) {
       const url = String(media.url ?? "");
       if (!/^https?:\/\//i.test(url)) continue;
       html += media.kind === "video"
@@ -158,9 +158,10 @@ function fullContent(r: FeedRow, aihot: string, lang: FeedLanguage): string | nu
         : `<p><img src="${escapeXml(url)}" alt="${escapeXml(String(media.alt ?? ""))}"></p>`;
     }
   } else if (r.body_html) {
-    html = withCover((en ? null : exportTranslation(r)) ?? r.body_html, r.cover, r.body_html);
+    html = withCover((en ? null : exportTranslation(r)) ?? r.body_html, filterCover(r.cover, r.stripped_images), r.body_html);
   }
   if (!html) return null;
+  html = stripBodyImages(html, r.stripped_images);
   // In English, a body written in Chinese is not carried: judged by its words, as a declared language can be wrong.
   if (en && isChineseText(html.replace(/<[^>]+>/g, " "))) return null;
   const credit = en
@@ -171,8 +172,8 @@ function fullContent(r: FeedRow, aihot: string, lang: FeedLanguage): string | nu
 
 function itemXml(r: FeedRow, includeContent: boolean, lang: FeedLanguage): string {
   const aihot = siteUrl(inLanguage(`/items/${r.id}`, lang));
-  const summary = r.summary ?? "";
-  const description = `<p>${escapeXml(summary)}</p>\n<p>🔗 <a href="${escapeXml(r.url)}">${lang === "en" ? "Read the original" : "阅读原文"}</a></p>\n<p>via ${escapeXml(SITE.name)} · <a href="${aihot}">${aihot}</a></p>`;
+  const summary = r.summary ? `<p>${escapeXml(r.summary)}</p>\n` : "";
+  const description = `${summary}<p>🔗 <a href="${escapeXml(r.url)}">${lang === "en" ? "Read the original" : "阅读原文"}</a></p>\n<p>via ${escapeXml(SITE.name)} · <a href="${aihot}">${aihot}</a></p>`;
   const publicCategory = toPublicApiCategory(r.category);
   const category = publicCategory ? `\n      <category>${escapeXml(feedCategoryLabelIn(publicCategory, lang))}</category>` : "";
   let content = "";
@@ -190,9 +191,19 @@ function itemXml(r: FeedRow, includeContent: boolean, lang: FeedLanguage): strin
     </item>`;
 }
 
-/** An English feed's articles as the English pages show them: the title and summary together, the source's name. */
+/**
+ * An English feed's articles as the English pages show them: selected items carry title and summary
+ * atomically; unselected `/en/feed/all.xml` items pre-translate headlines in the background and omit
+ * untranslated Chinese summaries rather than blocking the headline or mixing languages.
+ */
 const feedRows: english.Overlay<FeedRow[]> = (rows, c) => rows.map((r) => {
-  const [title, summary] = c.all([["headline", r.title], ["text", r.summary]]);
+  if (r.selected) {
+    const [title, summary] = c.all([["headline", r.title], ["text", r.summary]]);
+    return { ...r, title, summary, source_name: c.one("name", r.source_name) };
+  }
+  const title = c.one("headline", r.title);
+  const rawSummary = c.one("text", r.summary);
+  const summary = !needsEnglish(title) && needsEnglish(rawSummary) ? null : rawSummary;
   return { ...r, title, summary, source_name: c.one("name", r.source_name) };
 });
 
@@ -208,13 +219,14 @@ export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKe
         AND coalesce(p.published_at, p.discovered_at) <= ${now}`
     : sql`${seatedCondition(now)} ${publicCategoryCondition(category)}
         ${category ? sql`AND coalesce(p.published_at, p.discovered_at) >= ${new Date(now.getTime() - 7 * 86400_000)}` : sql``}`;
+  const candidateLimit = kind === "all" && lang === "en" ? ITEMS_KEPT * 6 : ITEMS_KEPT;
   const rows = await sql<FeedRow[]>`
     WITH page AS MATERIALIZED (
       SELECT p.article_id FROM publications p WHERE ${scope}
-      ORDER BY coalesce(p.published_at, p.discovered_at) DESC, p.article_id DESC LIMIT ${ITEMS_KEPT}
+      ORDER BY coalesce(p.published_at, p.discovered_at) DESC, p.article_id DESC LIMIT ${candidateLimit}
     )
-    SELECT ${PUBLIC_ITEM_COLUMNS}
-      ${includeContent ? sql`, p.channel, p.syndicate, a.language, a.x_post, a.x_article,
+    SELECT ${PUBLIC_ITEM_COLUMNS}, p.selected
+      ${includeContent ? sql`, p.channel, p.syndicate, p.stripped_images, a.language, a.x_post, a.x_article,
         CASE WHEN p.channel = 'x' THEN tr.body_text END AS zh_text, qt.text_zh AS quoted_zh,
         a.body_text, a.body_html, a.cover, tr.body_html AS tr_html, tr.complete AS tr_complete` : sql``}
     FROM page JOIN publications p ON p.article_id = page.article_id JOIN sources s ON s.id = p.source_id
@@ -223,8 +235,13 @@ export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKe
       LEFT JOIN quote_translations qt ON p.channel = 'x' AND qt.tweet_id = ${quotedTweetIdSql()}` : sql``}
     ORDER BY coalesce(p.published_at, p.discovered_at) DESC, p.article_id DESC`;
   const named = rows.map((r) => ({ ...r, source_name: publicSourceName(r.source_name) }));
-  // In English, an article whose title or summary is not yet is left out.
-  const shown = lang === "en" ? (await english.inEnglish(named, feedRows)).filter((r) => !needsEnglish(r.title) && !needsEnglish(r.summary)) : named;
+  // In English, selected items require both title and summary in English; unselected items in /en/feed/all.xml
+  // enter as soon as their headline is in English (omitting any untranslated Chinese summary).
+  const shown = lang === "en"
+    ? (await english.inEnglish(named, feedRows))
+        .filter((r) => !needsEnglish(r.title) && (!r.selected || !needsEnglish(r.summary)))
+        .slice(0, ITEMS_KEPT)
+    : named;
   const m = feedMeta(kind, lang);
   let meta = { title: m.title, description: m.description, homePath: m.homePath, selfPath: m.path, ttl: m.pollHintMinutes };
   if (category) {

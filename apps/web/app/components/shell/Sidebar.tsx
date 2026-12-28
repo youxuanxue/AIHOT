@@ -36,6 +36,7 @@ function SideLink({ item, dot, active }: { item: NavItem; dot: boolean; active: 
   return (
     <IntentLink
       to={item.to}
+      rel={item.nofollow ? "nofollow" : undefined}
       aria-current={active ? "page" : undefined}
       className={`flex h-10 items-center gap-2.5 rounded-control px-2.5 text-ui-body-sm transition-colors touch:h-11 ${
         active ? "bg-accent/10 font-semibold text-ink dark:bg-accent-soft" : "font-medium text-ink-3 hover:bg-bg-sunk hover:text-ink"
@@ -82,7 +83,7 @@ function Rail({ dot }: { dot: boolean }) {
               <span className={on ? "text-accent" : ""}>
                 <Icon size={20} />
               </span>
-              <span className="max-w-full truncate">{t(tab.label)}</span>
+              <span className="line-clamp-2 max-w-full text-center leading-[1.15] [overflow-wrap:anywhere]">{t(tab.label)}</span>
               {dot && tab.changelog && <span className="absolute right-2 top-2 size-1.5 rounded-full bg-hot" aria-label={t("有新的更新", "New updates")} />}
             </IntentLink>
           );
@@ -101,12 +102,11 @@ export function Sidebar({ changelogVersion }: { changelogVersion: string | null 
   const [navRef, navOverscroll] = useContainedScroll<HTMLElement>();
   const footRef = useRef<HTMLDivElement>(null);
   // The links scroll between the wordmark and the footer; in a short window the footer would leave them
-  // only a few rows, so the whole column scrolls instead. Sticky makes the column its own layer: z-30 puts it
-  // over the page's sticky day bars (z-20), so the 更多 panel it opens covers the timeline, not the other way round.
+  // only a few rows, so the whole column scrolls instead.
   return (
     <>
       <Rail dot={dot} />
-      <aside ref={columnRef} className={`scrollbar-thin sticky top-0 z-30 hidden h-dvh w-[180px] shrink-0 flex-col border-r border-line bg-sidebar px-3 pb-[max(14px,env(safe-area-inset-bottom))] pt-6 wide:flex short:overflow-y-auto ${columnOverscroll}`}>
+      <aside ref={columnRef} className={`scrollbar-thin sticky top-0 hidden h-dvh w-[180px] shrink-0 flex-col border-r border-line bg-sidebar px-3 pb-[max(14px,env(safe-area-inset-bottom))] pt-6 wide:flex short:overflow-y-auto ${columnOverscroll}`}>
         <Link to="/" className="mb-4 flex h-[50px] shrink-0 items-center px-1 text-ink" aria-label={t(`${SITE.name} 首页`, `${SITE.name} home`)}>
           <Wordmark size={26} />
         </Link>
@@ -147,14 +147,15 @@ export function Sidebar({ changelogVersion }: { changelogVersion: string | null 
             )}
             <MoreMenu anchor={() => footRef.current} />
           </div>
-          {/* Centred under the buttons; the full width keeps the longer public-security number on one line. */}
-          <div className="-mx-1 flex flex-col items-center gap-1.5">
+          {/* Centred under the buttons; the full width keeps the longer public-security number on one line. A browser
+              whose minimum font size draws these larger breaks them over even lines instead. */}
+          <div className="-mx-1 flex flex-col items-center gap-1.5 text-center [overflow-wrap:anywhere] [text-wrap:balance]">
             {SITE.poweredBy && (
-              <a href={SITE.poweredBy.url} target="_blank" rel="noopener" className="whitespace-nowrap text-ui-micro-6 leading-[1.3] text-ink-4 hover:text-ink-3">
+              <a href={SITE.poweredBy.url} target="_blank" rel="noopener" className="text-ui-micro-6 leading-[1.3] text-ink-4 hover:text-ink-3">
                 {t(<>由 {SITE.poweredBy.name} 驱动</>, <>Powered by {SITE.poweredBy.name}</>)}
               </a>
             )}
-            <Filings className="whitespace-nowrap text-ui-micro-6 leading-[1.3] text-ink-4 hover:text-ink-3" badgeSize={10} />
+            <Filings className="text-ui-micro-6 leading-[1.3] text-ink-4 hover:text-ink-3" badgeSize={10} />
           </div>
         </div>
       </aside>

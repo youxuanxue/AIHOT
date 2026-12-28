@@ -5,6 +5,8 @@
     ".react-router/types/**/*",
     "../../modules/*/web.tsx",
     "../../modules/*/web/**/*",
+    "../../modules/*/shared/**/*.ts",
+    "../../site/modules/web-*.ts",
     "../../site/**/*.tsx"
   ],
   "compilerOptions": {
@@ -18,7 +20,7 @@
       "vite/client"
     ],
     "target": "ES2022",
-    "module": "ES2022",
+    "module": "ESNext",
     "moduleResolution": "bundler",
     "jsx": "react-jsx",
     "rootDirs": [

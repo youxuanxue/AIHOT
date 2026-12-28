@@ -1,8 +1,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
-import { actorOf, sessionPrincipal, type AdminPrincipal } from "@aihot/backend/admin/auth";
+import { adminPagePrincipal } from "@aihot/backend/admin/preview";
 import { audit } from "@aihot/backend/audit";
-import { defineServerModule } from "@aihot/backend/modules";
+import { defineServerModule, type Previewer } from "@aihot/backend/modules";
 import { handoffMotherDraftToCopublisher } from "./backend/handoff.ts";
 import { EDITORIAL_PROFILES, resolveEditorialProfile } from "./backend/profiles.ts";
 import { QualityBlockedError, verifyMotherDraft, type FrozenMaterial } from "./backend/quality.ts";
@@ -51,16 +51,13 @@ const HandoffDraftRequestSchema = z.object({
 });
 
 function guarded(
-  fn: (req: FastifyRequest, reply: FastifyReply, admin: AdminPrincipal) => Promise<unknown>,
+  fn: (req: FastifyRequest, reply: FastifyReply, admin: Previewer) => Promise<unknown>,
 ) {
   return async (req: FastifyRequest, reply: FastifyReply) => {
     reply.header("Cache-Control", "no-store");
-    const admin = await sessionPrincipal(req.headers.cookie);
+    const admin = await adminPagePrincipal(req.headers.cookie);
     if (!admin) {
-      return reply.code(401).send({ code: "unauthorized", detail: "Sign in to the admin first." });
-    }
-    if (req.method !== "GET" && req.method !== "HEAD" && req.headers["x-csrf-token"] !== admin.csrf) {
-      return reply.code(403).send({ code: "forbidden", detail: "Missing or stale CSRF token." });
+      return reply.code(401).send({ code: "unauthorized", detail: "Admin access required." });
     }
     try {
       return await fn(req, reply, admin);
@@ -124,7 +121,7 @@ export const EDITORIAL_SERVER_MODULE = defineServerModule({
       guarded(async (req, _reply, admin) => {
         const parsed = GenerateDraftRequestSchema.parse(req.body ?? {});
         const out = await generateVerifiedMotherDraft(parsed);
-        await audit(actorOf(admin), "editorial.draft.generated", "editorial", out.profile.id, null, {
+        await audit(admin.actor, "editorial.draft.generated", "editorial", out.profile.id, null, {
           title: out.draft.title,
           materials: out.brief.materials.map((m) => m.id),
           score: out.draft.score,
@@ -177,7 +174,7 @@ export const EDITORIAL_SERVER_MODULE = defineServerModule({
           enforceRouting: parsed.enforceRouting ?? true,
           project: parsed.project,
         });
-        await audit(actorOf(admin), "editorial.draft.handoff", "editorial", pack.pack_id, null, {
+        await audit(admin.actor, "editorial.draft.handoff", "editorial", pack.pack_id, null, {
           account: parsed.account,
           html_sha256: pack.html_sha256,
           style_name: pack.style_name,

@@ -97,6 +97,12 @@ export interface FeedItemSummary extends Pick<ItemSummary, "id" | "title" | "sum
 
 export interface GroupInfo {
   factId: string;
+  /**
+   * The event's other facts folded into this card (the home timeline shows one row per event a day).
+   * Their reports open with this fact's, and the counts below cover them too, apart from the reports
+   * the card already lists as its developments.
+   */
+  alsoFactIds?: string[];
   /** Other public sources reporting this same news fact, under the current filters. */
   additionalSourceCount: number;
   /** Distinct public reports of this fact. */
@@ -113,6 +119,12 @@ export interface TimelineCard {
   anchorAt: string;
   item: FeedItemSummary;
   group: GroupInfo | null;
+  /**
+   * The event's other developments first reported the same Beijing day, newest first: the
+   * representative report of each other fact at that fact's first appearance, and a digest that names
+   * only this event. Each has a card of its own nowhere else on the timeline.
+   */
+  developments?: GroupReport[];
 }
 
 export interface HotStripEntry {
@@ -132,6 +144,11 @@ export interface TimelineFilters {
   tag: string | null;
 }
 
+export interface PoolFilters extends TimelineFilters {
+  fields?: string[];
+  minScore?: number;
+}
+
 export interface TimelineResponse {
   filters: TimelineFilters;
   cards: TimelineCard[];
@@ -141,7 +158,9 @@ export interface TimelineResponse {
 }
 
 export interface PoolResponse {
-  filters: TimelineFilters & { q: string | null; tab: "time" | "relevance" };
+  /** An exact topic identity, independent of text matches in the pool. */
+  historyTopic?: TopicLink;
+  filters: PoolFilters & { q: string | null; tab: "time" | "relevance" };
   items: FeedItemSummary[];
   /** Of the items' tags, each that is a topic's own, with that topic's slug. */
   tagTopics?: Record<string, string>;
@@ -163,6 +182,8 @@ export interface OutlineEntry {
  * unless …/original asks for the original. Only the body shown is sent, with its outline.
  */
 export interface SiteItemDetail extends ItemSummary {
+  /** First release in this site's selection. The source's date stays in publishedAt / publishedDay. */
+  releasedAt?: string | null;
   /** The source supplied a calendar day without a time. */
   publishedDay: string | null;
   /** The post with all its media; its text is the body, and the post it quotes is set as that body is. */
@@ -185,9 +206,18 @@ export interface SiteItemDetail extends ItemSummary {
   /** Indexable, but its own text says no more than its summary: only Google is asked not to index it. */
   googleNoindex: boolean;
   markdownAvailable: boolean;
+  /** Its row's on home when it leads one (counts and other reports over the row's facts); else its own fact's. */
   group: GroupInfo | null;
+  /** When it leads its row on home: the row's other developments of that day, as the row lists them. */
+  developments?: GroupReport[];
+  /** Inlined story follow-ups ("事件后续"), matching `/api/site/stories/:publicId/followups`. */
+  followups?: StoryFollowupsResponse | null;
   hasTranslation: boolean;
   bodyLanguage: "zh" | "original";
+  /** On sites with an English edition, true only when the EN page passes atomic readiness and is not a Chinese-origin stub. */
+  enIndexable?: boolean;
+  /** On English item responses, true when a Chinese-origin body was stripped so the EN page stays noindex. */
+  thinEnglish?: boolean;
   /** The pages its summary names (mentions.ts). */
   mentions: MentionTarget[];
 }
@@ -279,7 +309,30 @@ export interface StoryFactView {
  */
 export const STORY_INDEX_MIN_SOURCES = 2;
 
+export interface StoryArchiveEntry {
+  publicId: string;
+  title: string;
+  summary: string | null;
+  status: "active" | "watching" | "settled";
+  sourceCount: number;
+  reportCount: number;
+  firstReportAt: string | null;
+  latestAt: string | null;
+  topics: TopicLink[];
+}
+
+export interface StoriesArchiveResponse {
+  entries: StoryArchiveEntry[];
+  page: number;
+  pageCount: number;
+  pageSize: number;
+  total: number;
+  latestAt: string | null;
+}
+
 export interface StoryDetail {
+  /** When this site first published its own digest, independent of subsequent rewrites or reports. */
+  digestPublishedAt?: string | null;
   publicId: string;
   title: string;
   status: "active" | "watching" | "settled";
@@ -310,6 +363,8 @@ export interface StoryDetail {
   related: Array<StoryRef & { relation: "storyline" | "related" }>;
   /** The topics its reports belong to, most reports first. */
   topics: TopicLink[];
+  /** On sites with an English edition, true only when the EN story passes source threshold and atomic readiness. */
+  enIndexable?: boolean;
   /** The pages its overview names (mentions.ts). */
   mentions: MentionTarget[];
 }
@@ -411,14 +466,56 @@ export interface Brand {
   fill?: boolean;
 }
 
+export interface TopicHistoryCard {
+  name: string;
+  type: "company" | "product" | "model" | "field" | "protocol";
+  aliases: string[];
+  first: { date: string; title: string };
+  last: { date: string; title: string };
+}
+
+export interface TopicReport {
+  id: string;
+  title: string;
+  date: string;
+  source: string;
+}
+
+export interface TopicActivity {
+  since: string;
+  through: string;
+  events: Array<TopicReport & {
+    kind: "news" | "review" | "guide" | "opinion" | "integration";
+    more: TopicReport[];
+  }>;
+}
+
+export interface TopicHistory {
+  intro: string;
+  related: TopicLink[];
+  events: Array<{
+    date: string;
+    stage: string;
+    title: string;
+    change: string;
+    source: string;
+    url: string;
+    major?: boolean;
+    /** Verified first-party report since the last editorial review. */
+    automatic?: boolean;
+    links: TopicReport[];
+  }>;
+}
+
 export interface TopicSummary extends TopicLink {
+  history?: TopicHistoryCard;
   group: TopicGroupKey;
   definition: string;
   /** Companies: their logo mark where the site has one, else their initial. */
   brand: Brand | null;
-  /** Selected reports, one per fact (as v1 and RSS count the selected set). */
+  /** Rows of its selected reports, as home folds them: one per fact, an event's facts of one day in one row. */
   total: number;
-  /** Of those, in the last 30 days. */
+  /** Of those rows, in the last 30 days. */
   recent: number;
   /** Enough content to be listed and indexed. */
   indexable: boolean;
@@ -433,15 +530,28 @@ export interface TopicsResponse {
 
 /** Phone search only needs links, not the topic pages or full hot ranking. */
 export interface SearchSuggestions {
-  topics: Array<TopicLink & { group: TopicGroupKey }>;
+  topics: Array<TopicLink & { group: TopicGroupKey; aliases?: string[] }>;
   hot: Array<{ rank: number; title: string; to: string }>;
 }
 
+/** A topic page's row: home's row of the same event's day, kept to the topic's facts. */
+export interface TopicPageRow {
+  /** Its place in the list and its day, as home places its rows. */
+  anchorAt: string;
+  group: GroupInfo | null;
+  /** The topic's other facts of the event that day, under the lead. */
+  developments?: GroupReport[];
+}
+
 export interface TopicPage {
+  history?: TopicHistory;
   topic: TopicSummary & { groupName: string; /** Every listed report, selected or not. */ poolTotal: number };
   /** The site's modules' parts of the page, under their names; each module's web part draws its own. */
   modules: Record<string, unknown>;
+  /** Each row's lead. */
   items: FeedItemSummary[];
+  /** Each item's row, in the same order. */
+  rows?: TopicPageRow[];
   /** Of the items' tags, each that is a topic's own, with that topic's slug. */
   tagTopics?: Record<string, string>;
   page: number;

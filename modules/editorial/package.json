@@ -9,8 +9,6 @@
     "./backend/*": "./backend/*.ts"
   },
   "dependencies": {
-    "@aihot/backend": "*",
-    "@aihot/contracts": "*",
     "zod": "4.6.6"
   }
 }

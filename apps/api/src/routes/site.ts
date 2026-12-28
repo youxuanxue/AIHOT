@@ -2,30 +2,33 @@
 // Reads through the same public read layer as v1; no cookies are read or set. A site with an English edition
 // also answers what readers read in English, under /api/site/en/* (publication/english.ts).
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { readingApi, READER_LANGUAGES } from "@aihot/contracts/english";
+import { ENGLISH, needsEnglish, readingApi, READER_LANGUAGES, WAITING_ENGLISH_SECONDS } from "@aihot/contracts/english";
+import { isHistoricalDetail } from "@aihot/contracts/http-cache";
 import type { Locale } from "@aihot/contracts/i18n";
+import { parsePoolTab } from "@aihot/contracts/pool-filters";
 import { ARTICLE_ID_PATTERN, isCategoryKey, isChannelKey, type CategoryKey } from "@aihot/contracts/taxonomy";
 import { isReportKey, isReportKind, type ReportIndexResponse, type ReportLatestPage, type ReportNavigationResponse } from "@aihot/contracts/reports";
-import type { SearchSuggestions, SiteContact, TimelineFilters } from "@aihot/contracts/site";
+import { STORY_INDEX_MIN_SOURCES, type SearchSuggestions, type SiteContact, type TimelineFilters } from "@aihot/contracts/site";
 import { monthRange } from "@aihot/contracts/time";
 import { InvalidCursorError } from "@aihot/backend/lib/cursor";
 import { exportMarkdown, loadItemDetail } from "@aihot/backend/publication/detail";
+import { isChineseOriginItem } from "@aihot/backend/publication/items";
 import { itemUrl } from "@aihot/backend/publication/links";
 import { loadPool, SearchBusyError } from "@aihot/backend/publication/pool";
 import { loadTimeline } from "@aihot/backend/publication/timeline";
 import { loadStoryFollowups } from "@aihot/backend/publication/followups";
-import { loadGroupReports } from "@aihot/backend/publication/groups";
+import { loadGroupReports, MAX_ALSO_FACTS } from "@aihot/backend/publication/groups";
 import { hotSearchLinks, loadHotStrip } from "@aihot/backend/publication/hot";
 import { loadChangelog, siteMeta } from "@aihot/backend/site/meta";
 import { loadContact, loadMakerAvatar } from "@aihot/backend/site/contact";
 import { loadSiteStats } from "@aihot/backend/site/stats";
 import { itemAvailability } from "@aihot/backend/publication/availability";
-import { listTopicSummaries, loadTopicPage, topicBrowseLinks } from "@aihot/backend/publication/topics";
+import { listTopicSummaries, loadTopicActivity, loadTopicPage, topicBrowseLinks, topicLastPage } from "@aihot/backend/publication/topics";
 import * as english from "@aihot/backend/publication/english";
-import { registerFeedback } from "./feedback.ts";
-import { loadHot, loadStoryDetail, resolveStory } from "@aihot/backend/publication/stories";
+import { loadHot, loadStoriesArchive, loadStoryDetail, resolveStory, storiesArchiveLastPage } from "@aihot/backend/publication/stories";
 import { listReports, loadReport, reportNavigation, loadReportNavigation, loadReportMonth } from "@aihot/backend/publication/reports";
 import { clampedInt, looseQuery, QueryError, sendJsonWithEtag, sendProblem } from "../http/respond.ts";
+import { requestEnglishDemand } from "../http/english-demand.ts";
 
 type Handler = (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
 
@@ -69,8 +72,6 @@ export function registerSite(app: FastifyInstance) {
     return sendJsonWithEtag(req, reply, body, { etagPrefix: "contact", cacheControl: "public, max-age=300, s-maxage=300" });
   }));
 
-  registerFeedback(app);
-
   for (const lang of READER_LANGUAGES) registerReading(app, lang, readingApi("", lang));
 
   // Markdown export: attachment, 404 when there is nothing to export (same predicate as the button).
@@ -92,6 +93,16 @@ export function registerSite(app: FastifyInstance) {
 /** What readers read, in one language: the lists, articles, events, the hot ranking, reports and topics. */
 function registerReading(app: FastifyInstance, lang: Locale, base: string) {
   const en = lang === "en";
+  const waitingEnglishDeadline = () => `@${Math.floor(Date.now() / 1000) + WAITING_ENGLISH_SECONDS}`;
+  function detailCache(reply: FastifyReply, timestamp: string | null | undefined, awaitingEnglish: boolean, recentMaxAge: 60 | 120) {
+    if (awaitingEnglish) {
+      reply.header("X-Accel-Expires", waitingEnglishDeadline());
+      return `public, max-age=${WAITING_ENGLISH_SECONDS}, s-maxage=${WAITING_ENGLISH_SECONDS}, must-revalidate`;
+    }
+    return isHistoricalDetail(timestamp)
+      ? "public, max-age=300, s-maxage=3600, must-revalidate"
+      : `public, max-age=${recentMaxAge}, s-maxage=300, must-revalidate`;
+  }
   const shown = <T>(data: T, overlay: english.Overlay<T>): T | Promise<T> => (en ? english.inEnglish(data, overlay) : data);
   const send = async <T>(req: FastifyRequest, reply: FastifyReply, data: T, overlay: english.Overlay<T>, opts: { etagPrefix: string; cacheControl: string }) =>
     sendJsonWithEtag(req, reply, await shown(data, overlay), { ...opts, etagPrefix: en ? `en-${opts.etagPrefix}` : opts.etagPrefix });
@@ -118,45 +129,45 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     const filters = parseFilters(q);
     const page = clampedInt(q.page, 1, 50, 1);
     const search = q.q?.trim() ? q.q.trim().slice(0, 200) : null;
-    const tab = q.tab === "relevance" ? "relevance" : "time";
-    return send(req, reply, await loadPool({ ...filters, q: search, tab, page }), english.pool, { etagPrefix: "pool", cacheControl: "public, max-age=60, s-maxage=60" });
+    const { tab, fields, minScore } = parsePoolTab(q.tab);
+    return send(req, reply, await loadPool({ ...filters, q: search, tab, fields, minScore, page }), english.pool, { etagPrefix: "pool", cacheControl: "public, max-age=60, s-maxage=60" });
   }));
 
   // An English page reads an article's original: no body is translated into English.
-  app.get(`${base}/items/:id`, siteHandler(async (req, reply) => {
+  const itemHandler = (edition: "default" | "original") => siteHandler(async (req, reply) => {
     const id = (req.params as { id: string }).id;
     if (!ARTICLE_ID_PATTERN.test(id)) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "item not found" });
-    const result = await loadItemDetail(id, en ? "original" : "zh");
+    const result = await loadItemDetail(id, en || edition === "original" ? "original" : "zh");
+    if (result.kind === "gone") {
+      return sendProblem(req, reply, { status: 410, title: "Gone", code: "withdrawn", detail: "item withdrawn", cacheControl: "public, max-age=60, s-maxage=3600", extensions: { error: "gone" } });
+    }
     if (result.kind === "not_found") return sendProblem(req, reply, { status: 404, code: "not_found", detail: "item not found", cacheControl: "public, max-age=60" });
-    const ageMs = Date.now() - Date.parse(result.item.timelineAt ?? result.item.publishedAt ?? "");
-    const cacheControl = Number.isFinite(ageMs) && ageMs >= 24 * 3600_000
-      ? "public, max-age=300, s-maxage=3600, must-revalidate"
-      : "public, max-age=60, s-maxage=300, must-revalidate";
-    return send(req, reply, result.item, english.itemDetail, { etagPrefix: "item", cacheControl });
-  }));
-
-  if (!en) {
-    app.get(`${base}/items/:id/original`, siteHandler(async (req, reply) => {
-      const id = (req.params as { id: string }).id;
-      if (!ARTICLE_ID_PATTERN.test(id)) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "item not found" });
-      const result = await loadItemDetail(id, "original");
-      if (result.kind === "not_found") return sendProblem(req, reply, { status: 404, code: "not_found", detail: "item not found", cacheControl: "public, max-age=60" });
-      const ageMs = Date.now() - Date.parse(result.item.timelineAt ?? result.item.publishedAt ?? "");
-      const cacheControl = Number.isFinite(ageMs) && ageMs >= 24 * 3600_000
-        ? "public, max-age=300, s-maxage=3600, must-revalidate"
-        : "public, max-age=60, s-maxage=300, must-revalidate";
-      return sendJsonWithEtag(req, reply, result.item, { etagPrefix: "item-original", cacheControl });
-    }));
-  }
+    const { item, row } = result;
+    const eligible = ENGLISH !== null && item.indexable && !isChineseOriginItem(row);
+    if (ENGLISH) item.enIndexable = eligible && await english.allEnglishReady(english.itemAtomicTexts(item));
+    const body = await shown(item, english.itemDetail);
+    const enDemand = en && ENGLISH !== null && english.itemAtomicTexts(body).some(needsEnglish)
+      && requestEnglishDemand(req, { kind: "item", id });
+    const cacheControl = detailCache(reply, item.timelineAt ?? item.publishedAt, enDemand || (eligible && !item.enIndexable), 60);
+    const etagPrefix = en ? "en-item" : edition === "original" ? "item-original" : "item";
+    return sendJsonWithEtag(req, reply, body, { etagPrefix, cacheControl });
+  });
+  app.get(`${base}/items/:id`, itemHandler("default"));
+  if (!en) app.get(`${base}/items/:id/original`, itemHandler("original"));
 
   app.get(`${base}/stories/:publicId/followups`, siteHandler(async (req, reply) => {
-    const result = await loadStoryFollowups((req.params as { publicId: string }).publicId);
+    // The facts the page lists above (its row's of the day) are left out before the list is cut.
+    const exclude = [...new Set((looseQuery(req).exclude ?? "").split(",").filter((id) => /^[A-Za-z0-9_-]{6,40}$/.test(id)))].slice(0, MAX_ALSO_FACTS + 1);
+    const result = await loadStoryFollowups((req.params as { publicId: string }).publicId, undefined, exclude);
     if (!result) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "story not found" });
     return reply.header("Cache-Control", "no-store").send(await shown(result, english.followups));
   }));
 
   app.get(`${base}/groups/:factId/reports`, siteHandler(async (req, reply) => {
-    const data = await loadGroupReports({ factPublicId: (req.params as { factId: string }).factId, ...parseFilters(looseQuery(req)) });
+    const q = looseQuery(req);
+    // The facts folded into the same timeline row, as the row names them; anything else is not a fact's id.
+    const also = [...new Set((q.also ?? "").split(",").filter((id) => /^[A-Za-z0-9_-]{6,40}$/.test(id)))].sort().slice(0, MAX_ALSO_FACTS);
+    const data = await loadGroupReports({ factPublicId: (req.params as { factId: string }).factId, ...(also.length ? { also } : {}), ...parseFilters(q) });
     if (!data) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "reading group unavailable" });
     return reply.header("Cache-Control", "no-store").send(await shown(data, english.groupReports));
   }));
@@ -180,17 +191,55 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     return send(req, reply, body, english.suggestions, { etagPrefix: "suggestions", cacheControl: "public, max-age=30, s-maxage=30, must-revalidate" });
   }));
 
+  app.get(`${base}/topics/:slug/activity`, siteHandler(async (req, reply) => {
+    const data = await loadTopicActivity((req.params as { slug: string }).slug);
+    if (!data) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "topic activity not found" });
+    return send(req, reply, data, english.topicActivity, { etagPrefix: "topic-activity", cacheControl: "private, no-store" });
+  }));
+
   app.get(`${base}/topics/:slug`, siteHandler(async (req, reply) => {
     const slug = (req.params as { slug: string }).slug;
-    const data = await loadTopicPage(slug, Number(looseQuery(req).page ?? 1));
-    if (!data) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "topic page not found", cacheControl: "public, max-age=60" });
-    return send(req, reply, data, english.topicPage, { etagPrefix: "topic", cacheControl: "public, max-age=60, s-maxage=60" });
+    const page = Number(looseQuery(req).page ?? 1);
+    const data = await loadTopicPage(slug, page);
+    if (!data) {
+      // A page past the end, as a topic's pages shrink, leads to its last page for now (307): the page comes
+      // back as the topic grows. The web page follows, as it follows a merged story for good (308).
+      const last = Number.isInteger(page) && page > 1 ? await topicLastPage(slug) : null;
+      if (last !== null && page > last) {
+        return reply.code(307).header("Location", `${base}/topics/${encodeURIComponent(slug)}?page=${last}`).header("Cache-Control", "public, max-age=60").send({ mergedInto: String(last) });
+      }
+      return sendProblem(req, reply, { status: 404, code: "not_found", detail: "topic page not found", cacheControl: "public, max-age=60" });
+    }
+    return send(req, reply, data, english.topicPage, {
+      etagPrefix: "topic",
+      cacheControl: page === 1 ? "public, max-age=300, s-maxage=3600" : "public, max-age=60, s-maxage=300",
+    });
   }));
 
   app.get(`${base}/hot`, siteHandler(async (req, reply) => {
     // English cards are clipped once translated (english.hot): the Chinese is read whole.
     const data = await loadHot(en ? (text) => text : undefined);
     return send(req, reply, data, english.hot, { etagPrefix: "hot", cacheControl: "public, max-age=30, s-maxage=30" });
+  }));
+
+  app.get(`${base}/stories`, siteHandler(async (req, reply) => {
+    const raw = looseQuery(req).page ?? "1";
+    const page = /^\d+$/.test(raw) ? Number(raw) : NaN;
+    if (!Number.isInteger(page) || page < 1) {
+      return sendProblem(req, reply, { status: 404, code: "not_found", detail: "stories page not found", cacheControl: "public, max-age=60" });
+    }
+    const data = en ? await english.loadStoriesArchiveEn(page) : await loadStoriesArchive(page);
+    if (!data) {
+      const last = en ? await english.storiesArchiveLastPageEn() : await storiesArchiveLastPage();
+      if (page > last) {
+        return reply.code(307).header("Location", `${base}/stories?page=${last}`).header("Cache-Control", "public, max-age=60").send({ mergedInto: String(last) });
+      }
+      return sendProblem(req, reply, { status: 404, code: "not_found", detail: "stories page not found", cacheControl: "public, max-age=60" });
+    }
+    return sendJsonWithEtag(req, reply, data, {
+      etagPrefix: en ? "en-stories" : "stories",
+      cacheControl: page > 1 ? "public, max-age=60, s-maxage=60" : "public, max-age=60, s-maxage=300",
+    });
   }));
 
   app.get(`${base}/stories/:publicId`, siteHandler(async (req, reply) => {
@@ -202,7 +251,21 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     if (found.kind === "not_found") return sendProblem(req, reply, { status: 404, code: "not_found", detail: "story not found", cacheControl: "public, max-age=60" });
     const data = await loadStoryDetail(found.storyId);
     if (!data) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "story not public", cacheControl: "public, max-age=60" });
-    return send(req, reply, data, english.story, { etagPrefix: "story", cacheControl: "public, max-age=60, s-maxage=60" });
+    if (ENGLISH) {
+      data.enIndexable = data.sourceCount >= STORY_INDEX_MIN_SOURCES && await english.allEnglishReady(english.storyAtomicTexts(data));
+    }
+    const body = await shown(data, english.story);
+    const storyMissingEn = en && ENGLISH !== null && (
+      english.storyAtomicTexts(body).some(needsEnglish)
+      || body.developments.some((d) => needsEnglish(d.title) || needsEnglish(d.representative.title))
+      || body.officialReports.some((r) => needsEnglish(r.title))
+      || body.timeline.some((r) => needsEnglish(r.title) || needsEnglish(r.summary))
+    );
+    const enDemand = storyMissingEn && requestEnglishDemand(req, { kind: "story", storyId: found.storyId });
+    if (enDemand || (ENGLISH && data.sourceCount >= STORY_INDEX_MIN_SOURCES && !data.enIndexable)) {
+      reply.header("X-Accel-Expires", waitingEnglishDeadline());
+    }
+    return sendJsonWithEtag(req, reply, body, { etagPrefix: en ? "en-story" : "story", cacheControl: "public, max-age=60, s-maxage=60" });
   }));
 
   app.get(`${base}/reports/:kind`, siteHandler(async (req, reply) => {
@@ -218,6 +281,10 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     if (!isReportKind(kind)) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "unknown report kind" });
     const index = await listReports(kind);
     const report = index[0] ? await loadReport(kind, index[0].key) : null;
+    if (ENGLISH && report) {
+      report.enIndexable = await english.allEnglishReady(english.reportAtomicTexts(report));
+      if (!report.enIndexable) reply.header("X-Accel-Expires", waitingEnglishDeadline());
+    }
     const body: ReportLatestPage = { index: reportNavigation(kind, index, report?.key ?? ""), report };
     return send(req, reply, body, english.reportLatest, { etagPrefix: "report-latest", cacheControl: "public, max-age=60, s-maxage=60" });
   }));
@@ -243,10 +310,8 @@ function registerReading(app: FastifyInstance, lang: Locale, base: string) {
     }
     const data = await loadReport(kind, key);
     if (!data) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "report not found", cacheControl: "public, max-age=60" });
-    const ageMs = Date.now() - Date.parse(data.generatedAt ?? "");
-    const cacheControl = Number.isFinite(ageMs) && ageMs >= 24 * 3600_000
-      ? "public, max-age=300, s-maxage=3600, must-revalidate"
-      : "public, max-age=120, s-maxage=300, must-revalidate";
+    if (ENGLISH) data.enIndexable = await english.allEnglishReady(english.reportAtomicTexts(data));
+    const cacheControl = detailCache(reply, data.generatedAt, ENGLISH !== null && !data.enIndexable, 120);
     return send(req, reply, data, english.report, { etagPrefix: "report", cacheControl });
   }));
 }

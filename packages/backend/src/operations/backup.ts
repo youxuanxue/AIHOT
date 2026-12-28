@@ -7,6 +7,7 @@ import { execFile } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, open, readdir, rm, stat } from "node:fs/promises";
+import { devNull } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { beijingDate, beijingWeekday } from "@aihot/contracts/time";
@@ -210,8 +211,9 @@ export async function runBackup(now = new Date()) {
   // Raw analytics events and 30-day error signatures keep their tables but not their rows: the privacy notice
   // keeps them 30 days, a backup lives up to 100, and daily aggregates and visitor states are tables of their own.
   await run("pg_dump", ["--format=custom", "--compress=6", "--no-owner", "--exclude-table-data=analytics_events", "--exclude-table-data=ops_error_signatures", "--file", dump, connection.href], { env, maxBuffer: 16 * 1024 * 1024 });
-  // Verify before shipping: the archive must list cleanly.
-  await run("pg_restore", ["--list", dump], { maxBuffer: 64 * 1024 * 1024 });
+  // Verify before shipping: unpack every table's rows and discard them. Listing would read only the table of
+  // contents, which stays intact when the rows behind it are damaged or cut short.
+  await run("pg_restore", ["--file", devNull, dump]);
   const files = path.join(dir, `${name}-files-${stamp}.tar.gz`);
   // No archive when there are no attachments. A failure to read or pack existing files is
   // tried once more and otherwise reported: the database dump still ships, but the run fails.
@@ -220,7 +222,7 @@ export async function runBackup(now = new Date()) {
   // key remains). Without the internal chat they stay here for good, referred to as local: files.
   let filesError: string | null = null;
   try {
-    for (const d of screenshotsForwarded() ? ["uploads"] : ["uploads", FEEDBACK_SCREENSHOTS_DIR]) {
+    for (const d of screenshotsForwarded() ? ["uploads", "page-snapshots"] : ["uploads", "page-snapshots", FEEDBACK_SCREENSHOTS_DIR]) {
       const info = await stat(path.join(config.dataDir, d)).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
         throw error;

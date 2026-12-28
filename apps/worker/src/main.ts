@@ -6,13 +6,16 @@ import { setOriginConcurrencyLimit } from "@aihot/backend/lib/http-fetch";
 import { dispatchLocalCacheInvalidation, listenPublicCache } from "@aihot/backend/lib/cache-notify";
 import { closeDb, setDbSessionTimeouts } from "@aihot/backend/db";
 import { getBoss, stopBoss, workModuleQueues } from "@aihot/backend/jobs/queue";
-import { installModules, stopModules } from "@aihot/backend/modules";
+import { stopScheduler } from "@aihot/backend/jobs/scheduler";
+import { installModules, startModules, stopModules } from "@aihot/backend/modules";
 import { SERVER_MODULES } from "@aihot/site/modules/server";
 import { registerContentJobs } from "@aihot/backend/jobs/content";
 import { registerSourceJobs } from "@aihot/backend/jobs/sources";
 import { registerEventJobs } from "@aihot/backend/jobs/events";
 import { registerNotifyJobs } from "@aihot/backend/jobs/notify";
 import { registerPublicationJobs } from "@aihot/backend/jobs/publication";
+import { logError } from "@aihot/backend/lib/log-error";
+import { startSearchIndexMaintainer } from "@aihot/backend/publication/search-index";
 import { registerSchedules } from "./schedules.ts";
 import { ensureContentTargets } from "@aihot/backend/notify/deliver";
 import { startHeartbeat } from "@aihot/backend/operations/heartbeat";
@@ -36,8 +39,12 @@ await registerNotifyJobs(boss);
 await registerPublicationJobs(boss);
 await workModuleQueues(boss);
 await registerSchedules(boss);
-const heartbeat = startHeartbeat("worker");
+const stopHeartbeat = startHeartbeat("worker");
+await startModules();
 const release = process.env.AIHOT_RELEASE ?? "dev";
+const stopSearchIndex = startSearchIndexMaintainer((err) => {
+  console.error(JSON.stringify({ level: "error", svc: "worker", release, msg: "search index refresh failed", err: logError(err) }));
+});
 console.log(JSON.stringify({ level: "info", svc: "worker", release, msg: "worker started", pid: process.pid }));
 
 let stopping = false;
@@ -46,10 +53,12 @@ const shutdown = async () => {
   stopping = true;
   const started = performance.now();
   console.log(JSON.stringify({ level: "info", svc: "worker", release, msg: "worker stopping" }));
-  clearInterval(heartbeat);
-  await stopBoss();
+  const searchIndexStopped = stopSearchIndex();
+  await Promise.all([stopScheduler(), stopBoss()]);
   await stopCacheListener();
+  await searchIndexStopped;
   await stopModules();
+  await stopHeartbeat();
   const closing = performance.now();
   await closeDb();
   console.log(JSON.stringify({ level: "info", svc: "worker", release, msg: "worker stopped", elapsedMs: Math.round(performance.now() - started),
