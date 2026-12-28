@@ -5,6 +5,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { WorkOptions } from "pg-boss";
 import type { z } from "zod";
+import type { Text } from "@aihot/contracts/i18n";
 import type { MentionTarget } from "@aihot/contracts/mentions";
 import type { Brand } from "@aihot/contracts/site";
 import type { Db } from "./db.ts";
@@ -14,6 +15,7 @@ import type { EditorialPolicy } from "./editorial/policy.ts";
 import type { QueueOptions } from "./jobs/queue.ts";
 import type { Finding, FollowUp } from "./lib/alerts.ts";
 import type { WantedText } from "./publication/english.ts";
+import type { TopicHistory, TopicHistoryCard, TopicActivity } from "@aihot/contracts/site";
 import type { Topic, TopicMember } from "./publication/topics.ts";
 
 /** A cron schedule (Asia/Shanghai), recorded in job_runs like the engine's (apps/worker/src/schedules.ts). */
@@ -83,7 +85,7 @@ export interface LlmsLines {
   /** What the topics section's opening sentence goes on to say about the topic pages, a clause each after "；". */
   topics?: string[];
   /** Sentences after the access section's opening one. */
-  access?: string[];
+  access?: Text[];
   /** Its clients built on the Agent guide, by name: the guide's line says Agents without them read it, and that they read it too. */
   guideClients?: string[];
   /** Ways in of its own beside MCP, RSS and the API, a line each after the guide's. */
@@ -272,7 +274,7 @@ export interface ServerModule {
     /** Questions answered by a web page's Markdown representation, without an MCP tool. */
     pages?: Array<{ ask: string; where: string }>;
     /** The guide's "请求" list (how to ask), after the engine's first entry. */
-    requests?: string[];
+    requests?: Text[];
   };
   llms?: () => Promise<LlmsLines> | LlmsLines;
   sitemap?: {
@@ -300,6 +302,18 @@ export interface ServerModule {
   english?: () => Promise<WantedText[]>;
   /** Topic pages (publication/topics.ts). */
   topics?: {
+    /** Dated public histories are independent of selected report counts. */
+    history?: {
+      cards: ReadonlyMap<string, TopicHistoryCard>;
+      /** Current end of the timeline, in one read for the whole directory. */
+      latest?: (now: Date) => Promise<ReadonlyMap<string, TopicHistoryCard["last"]>>;
+      /** Topic pages that explicitly cite an article even when it is outside their feed. */
+      references: ReadonlyMap<string, string[]>;
+      additional?: (row: { title: string; url: string; timeline_at: Date }) => string[];
+      revisions?: (now: Date) => Promise<ReadonlyMap<string, string>>;
+      read: (topic: Topic, now: Date) => Promise<TopicHistory | undefined>;
+      activity: (topic: Topic, now: Date) => Promise<TopicActivity>;
+    };
     /**
      * Its part of a topic page, under its name in TopicPage.modules; its web module draws it. The page names
      * reports only as they are now, so withdrawals and corrections apply although the index is a minute old.

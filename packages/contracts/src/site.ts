@@ -158,6 +158,8 @@ export interface TimelineResponse {
 }
 
 export interface PoolResponse {
+  /** An exact topic identity, independent of text matches in the pool. */
+  historyTopic?: TopicLink;
   filters: PoolFilters & { q: string | null; tab: "time" | "relevance" };
   items: FeedItemSummary[];
   /** Of the items' tags, each that is a topic's own, with that topic's slug. */
@@ -180,6 +182,8 @@ export interface OutlineEntry {
  * unless …/original asks for the original. Only the body shown is sent, with its outline.
  */
 export interface SiteItemDetail extends ItemSummary {
+  /** First release in this site's selection. The source's date stays in publishedAt / publishedDay. */
+  releasedAt?: string | null;
   /** The source supplied a calendar day without a time. */
   publishedDay: string | null;
   /** The post with all its media; its text is the body, and the post it quotes is set as that body is. */
@@ -327,6 +331,8 @@ export interface StoriesArchiveResponse {
 }
 
 export interface StoryDetail {
+  /** When this site first published its own digest, independent of subsequent rewrites or reports. */
+  digestPublishedAt?: string | null;
   publicId: string;
   title: string;
   status: "active" | "watching" | "settled";
@@ -460,7 +466,49 @@ export interface Brand {
   fill?: boolean;
 }
 
+export interface TopicHistoryCard {
+  name: string;
+  type: "company" | "product" | "model" | "field" | "protocol";
+  aliases: string[];
+  first: { date: string; title: string };
+  last: { date: string; title: string };
+}
+
+export interface TopicReport {
+  id: string;
+  title: string;
+  date: string;
+  source: string;
+}
+
+export interface TopicActivity {
+  since: string;
+  through: string;
+  events: Array<TopicReport & {
+    kind: "news" | "review" | "guide" | "opinion" | "integration";
+    more: TopicReport[];
+  }>;
+}
+
+export interface TopicHistory {
+  intro: string;
+  related: TopicLink[];
+  events: Array<{
+    date: string;
+    stage: string;
+    title: string;
+    change: string;
+    source: string;
+    url: string;
+    major?: boolean;
+    /** Verified first-party report since the last editorial review. */
+    automatic?: boolean;
+    links: TopicReport[];
+  }>;
+}
+
 export interface TopicSummary extends TopicLink {
+  history?: TopicHistoryCard;
   group: TopicGroupKey;
   definition: string;
   /** Companies: their logo mark where the site has one, else their initial. */
@@ -482,7 +530,7 @@ export interface TopicsResponse {
 
 /** Phone search only needs links, not the topic pages or full hot ranking. */
 export interface SearchSuggestions {
-  topics: Array<TopicLink & { group: TopicGroupKey }>;
+  topics: Array<TopicLink & { group: TopicGroupKey; aliases?: string[] }>;
   hot: Array<{ rank: number; title: string; to: string }>;
 }
 
@@ -496,6 +544,7 @@ export interface TopicPageRow {
 }
 
 export interface TopicPage {
+  history?: TopicHistory;
   topic: TopicSummary & { groupName: string; /** Every listed report, selected or not. */ poolTotal: number };
   /** The site's modules' parts of the page, under their names; each module's web part draws its own. */
   modules: Record<string, unknown>;

@@ -8,6 +8,7 @@ import { sql, type Db } from "../db.ts";
 import { isChineseText } from "../lib/text.ts";
 import { isEmptyOrLinkOnly, quotedTweetIdSql, withXArticle } from "../content/posts.ts";
 import { filterMediaItems, proxiedImage, proxiedImageSet } from "../media/imgproxy.ts";
+import { IMAGE_WIDTHS } from "../media/renditions.ts";
 import { sourceOwnsPost } from "../sources/account.ts";
 import { displayTags, publicSourceName } from "./rules.ts";
 import { foldableSelectionCondition, seatedCondition, storyReportCondition } from "./scope.ts";
@@ -52,6 +53,11 @@ export interface ItemRow {
   /** Chinese translation of the post an X post quotes. */
   quoted_zh: string | null;
 }
+
+/** A restored selection can have a later release gate. Its first published copy keeps its date. */
+export const FIRST_SELECTION_DATE = sql`CASE WHEN p.selected AND p.visible_after IS NOT NULL THEN
+  least(p.visible_after, (SELECT changed_at FROM selected_ledger WHERE article_id = p.article_id AND op = 'upsert' ORDER BY seq LIMIT 1))
+END`;
 
 /** The article fields shared by the website, API, Agent tools and both RSS formats. */
 export const PUBLIC_ITEM_COLUMNS = sql`p.article_id AS id, p.title, p.summary, p.url, p.category, p.published_at, s.name AS source_name`;
@@ -194,8 +200,16 @@ export function xView(row: Pick<ItemRow, "x_post" | "zh_text"> & Partial<Pick<It
     quoted,
     article: !!row.x_article?.text,
     // A multi-image list grid is 112 CSS px wide; one image can be 240 px. Keep 3x pixels for both.
-    // The detail preview and its on-demand full image have separate addresses.
-    media: media.map(({ raw, view }) => compact && media.length > 1 ? mediaView(raw, "card", responsive)! : view),
+    // Article grid tiles are at most ~380 CSS px. Reuse the existing 720px feed thumbnail for
+    // still photos, without advertising a second URL to bulk readers. Single images, animations
+    // and unknown formats keep the reading rendition. Zoom always gets the full image.
+    media: media.map(({ raw, view }) => {
+      if (media.length === 1) return view;
+      if (compact) return mediaView(raw, "card", responsive)!;
+      if (!responsive || view.poster || view.kind !== "image" || !view.width || view.width <= IMAGE_WIDTHS.thumb
+        || !/[.]jpe?g(?:[?#]|$)/i.test(raw.url)) return view;
+      return { ...view, url: proxiedImage(raw.url, "thumb")! };
+    }),
   };
 }
 
