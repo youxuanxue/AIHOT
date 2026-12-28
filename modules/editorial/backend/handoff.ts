@@ -1,4 +1,8 @@
-import { resolveEditorialProfile, type AccountEditorialProfile } from "./profiles.ts";
+import {
+  resolveAllowCommentPrompt,
+  resolveEditorialProfile,
+  type AccountEditorialProfile,
+} from "./profiles.ts";
 import { checkDeterministicDraftGates, type FrozenMaterial } from "./quality.ts";
 
 export interface CopublisherPackSummary {
@@ -39,6 +43,7 @@ export interface HandoffOptions {
   markdown: string;
   account: string | AccountEditorialProfile;
   materials?: readonly FrozenMaterial[];
+  target?: "gzh" | "matrix" | "xhs";
   cardPolicy?: "none" | "generate";
   packId?: string;
   digest?: string;
@@ -47,6 +52,26 @@ export interface HandoffOptions {
   opsToken?: string;
   enforceRouting?: boolean;
   project?: string;
+}
+
+export interface DistributionBundleItem {
+  account: string | AccountEditorialProfile;
+  title: string;
+  markdownPath?: string;
+  htmlPath?: string;
+  text?: string;
+  cover?: string;
+  author?: string;
+  headless?: boolean;
+  screenshot?: string;
+}
+
+export interface CopublisherDistributionBundle {
+  batch_id: string;
+  source: "aihot";
+  project: string;
+  title: string;
+  targets: Array<Record<string, unknown>>;
 }
 
 function resolveCopublisherConnection(opsUrl?: string, opsToken?: string): {
@@ -129,25 +154,26 @@ export async function fetchCopublisherMatrixRouting(options?: {
 export function validateEditorialAccountAgainstRouting(
   routingDoc: CopublisherProjectRouting,
   accountName: string,
+  platform = "gzh",
 ): void {
   const routing = routingDoc.routing ?? {};
-  const forbiddenGzh = (routing.forbidden ?? []).find((entry) => entry.platform === "gzh");
-  if (forbiddenGzh) {
+  const forbiddenPlatform = (routing.forbidden ?? []).find((entry) => entry.platform === platform);
+  if (forbiddenPlatform) {
     const err = new Error(
-      `copublisher 矩阵路由校验失败: 项目 ${routingDoc.project} 禁止投放 gzh (${forbiddenGzh.reason ?? "forbidden"})`,
+      `copublisher 矩阵路由校验失败: 项目 ${routingDoc.project} 禁止投放 ${platform} (${forbiddenPlatform.reason ?? "forbidden"})`,
     ) as Error & { statusCode?: number };
     err.statusCode = 400;
     throw err;
   }
 
   const allowedAccounts = [...(routing.p0 ?? []), ...(routing.p1 ?? []), ...(routing.p2 ?? [])]
-    .filter((entry) => entry.platform === "gzh" && typeof entry.account === "string")
+    .filter((entry) => entry.platform === platform && typeof entry.account === "string")
     .map((entry) => entry.account!.trim())
     .filter((name) => name.length > 0);
 
   if (allowedAccounts.length === 0) {
     const err = new Error(
-      `copublisher 矩阵路由校验失败: 项目 ${routingDoc.project} 未分配任何 gzh 账号`,
+      `copublisher 矩阵路由校验失败: 项目 ${routingDoc.project} 未分配任何 ${platform} 账号`,
     ) as Error & { statusCode?: number };
     err.statusCode = 400;
     throw err;
@@ -156,27 +182,83 @@ export function validateEditorialAccountAgainstRouting(
   const normalizedAccount = accountName?.trim() ?? "";
   if (!normalizedAccount || !allowedAccounts.includes(normalizedAccount)) {
     const err = new Error(
-      `copublisher 矩阵路由校验失败: 项目 ${routingDoc.project} 的 gzh 仅允许账号 [${allowedAccounts.join(", ")}]，禁止投递到 ${accountName}`,
+      `copublisher 矩阵路由校验失败: 项目 ${routingDoc.project} 的 ${platform} 仅允许账号 [${allowedAccounts.join(", ")}]，禁止投递到 ${accountName}`,
     ) as Error & { statusCode?: number };
     err.statusCode = 400;
     throw err;
   }
 }
 
+export function buildCopublisherDistributionBundle(input: {
+  batchId: string;
+  title: string;
+  project?: string;
+  items: readonly DistributionBundleItem[];
+  routingDoc: CopublisherProjectRouting;
+}): CopublisherDistributionBundle {
+  const project = (input.project ?? "aihot").trim() || "aihot";
+  const targets: Array<Record<string, unknown>> = [];
+
+  for (const item of input.items) {
+    const profile = resolveEditorialProfile(item.account);
+    const platform = profile.platform ?? "gzh";
+    validateEditorialAccountAgainstRouting(input.routingDoc, profile.name, platform);
+    const target: Record<string, unknown> = {
+      platform,
+      account: profile.name,
+      title: item.title,
+    };
+    if (item.htmlPath) target.html_path = item.htmlPath;
+    if (item.markdownPath) target.markdown_path = item.markdownPath;
+    if (item.text) target.text = item.text;
+    if (item.cover) target.cover = item.cover;
+    if (item.author) target.author = item.author;
+    if (item.headless !== undefined) target.headless = item.headless;
+    if (item.screenshot) target.screenshot = item.screenshot;
+    targets.push(target);
+  }
+
+  return {
+    batch_id: input.batchId,
+    source: "aihot",
+    project,
+    title: input.title,
+    targets,
+  };
+}
+
 export async function handoffMotherDraftToCopublisher(
   options: HandoffOptions,
 ): Promise<CopublisherPackSummary> {
   const profile = resolveEditorialProfile(options.account);
-  if (options.materials && options.materials.length > 0) {
-    checkDeterministicDraftGates(options.markdown, options.materials);
+  const platform = profile.platform ?? "gzh";
+  if (platform !== "gzh" && options.target !== "matrix") {
+    throw Object.assign(
+      new Error(
+        `非公众号平台 ${platform} 不支持单独打包，请使用 buildCopublisherDistributionBundle 走 draft-batch 或显式指定 target: "matrix"`,
+      ),
+      { statusCode: 400 },
+    );
   }
+
+  let routingDoc: CopublisherProjectRouting | undefined;
   if (options.enforceRouting) {
-    const routingDoc = await fetchCopublisherMatrixRouting({
+    routingDoc = await fetchCopublisherMatrixRouting({
       project: options.project,
       opsUrl: options.opsUrl,
       opsToken: options.opsToken,
     });
-    validateEditorialAccountAgainstRouting(routingDoc, profile.name);
+    validateEditorialAccountAgainstRouting(routingDoc, profile.name, platform);
+  }
+
+  if (options.materials && options.materials.length > 0) {
+    const allowCommentPrompt = routingDoc
+      ? resolveAllowCommentPrompt(platform, routingDoc)
+      : profile.allowCommentPrompt;
+    checkDeterministicDraftGates(options.markdown, options.materials, {
+      titleMaxChars: profile.titleMaxChars,
+      allowCommentPrompt,
+    });
   }
   const { baseUrl, token } = resolveCopublisherConnection(options.opsUrl, options.opsToken);
   const headers = buildAuthHeaders(token, true);
@@ -186,6 +268,7 @@ export async function handoffMotherDraftToCopublisher(
     headers,
     body: JSON.stringify({
       markdown: options.markdown,
+      target: options.target,
       style_name: profile.styleName,
       card_policy: options.cardPolicy ?? "generate",
       card_theme: profile.cardTheme,

@@ -3,9 +3,17 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import {
+  buildCopublisherDistributionBundle,
   fetchCopublisherMatrixRouting,
   handoffMotherDraftToCopublisher,
+  validateEditorialAccountAgainstRouting,
+  type CopublisherProjectRouting,
 } from "../backend/handoff.ts";
+import {
+  EDITORIAL_PROFILES,
+  resolveEditorialProfile,
+  selectEditorialProfilesForTraits,
+} from "../backend/profiles.ts";
 import {
   checkDeterministicDraftGates,
   evaluateStructuredReview,
@@ -287,6 +295,193 @@ test("handoff enforces copublisher matrix routing when enforceRouting is enabled
         /invalid payload/i.test(err.message) &&
         (err as Error & { statusCode?: number }).statusCode === 502,
     );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("trait-based planning selects matching channels, skips conflicting personas, and derives no-comment from SSOT", () => {
+  const routingDoc: CopublisherProjectRouting = {
+    project: "aihot",
+    version: "v3.1",
+    global_rules: {
+      light_no_comment_platforms: ["weibo", "twitter", "qq_qzone", "telegram"],
+    },
+    routing: {
+      p0: [
+        { platform: "gzh", account: "职场螺丝刀" },
+        { platform: "zhihu_article", account: "懿起智能" },
+        { platform: "toutiao", account: "懿起看中国" },
+      ],
+      p1: [
+        { platform: "gzh", account: "懿起成长" },
+        { platform: "gzh", account: "日日生金日日福" },
+        { platform: "zsxq", account: "懿起智能" },
+      ],
+      p2: [{ platform: "weibo", account: "懿起看中国" }],
+      forbidden: [{ platform: "douyin", reason: "禁投纯 AI 热点" }],
+    },
+  };
+  const plan = selectEditorialProfilesForTraits(
+    ["enterprise_security", "personal_finance", "workplace_ai"],
+    routingDoc,
+  );
+  const selectedIds = plan.selected.map((p) => p.id);
+  assert.deepEqual(selectedIds, [
+    "zhichangluosidao",
+    "ririshengjinrifu",
+    "zhihu_yiqizhineng",
+    "toutiao_yiqikanzhongguo",
+    "zsxq_yiqizhineng",
+    "weibo_yiqikanzhongguo",
+  ]);
+  const selectedWeibo = plan.selected.find((p) => p.id === "weibo_yiqikanzhongguo");
+  assert.equal(selectedWeibo?.allowCommentPrompt, false);
+  assert.equal(EDITORIAL_PROFILES.weibo_yiqikanzhongguo?.allowCommentPrompt, undefined);
+
+  const skippedYiqichengzhang = plan.skipped.find((s) => s.profile.id === "yiqichengzhang");
+  assert.ok(skippedYiqichengzhang);
+  assert.match(skippedYiqichengzhang.reason, /人设冲突/);
+
+  assert.equal(resolveEditorialProfile("zhihu_article:懿起智能").id, "zhihu_yiqizhineng");
+  assert.equal(resolveEditorialProfile("zsxq:懿起智能").id, "zsxq_yiqizhineng");
+});
+
+test("deterministic gates enforce channel titleMaxChars, disallow comment prompts on P2, and warn on AI cliches", () => {
+  assert.throws(
+    () =>
+      checkDeterministicDraftGates(VALID_MOTHER_DRAFT, FROZEN_MATERIALS, {
+        titleMaxChars: 20,
+      }),
+    /超过渠道上限 20 字/,
+  );
+
+  const withCommentPrompt = VALID_MOTHER_DRAFT.replace(
+    "带数字和日期的判断逐项回到原始出处核对",
+    "欢迎留言在评论区聊聊你的看法",
+  );
+  assert.throws(
+    () =>
+      checkDeterministicDraftGates(withCommentPrompt, FROZEN_MATERIALS, {
+        allowCommentPrompt: false,
+      }),
+    /禁止出现引导评论区互动的话术/,
+  );
+
+  const withCliche = VALID_MOTHER_DRAFT.replace(
+    "带数字和日期的判断逐项回到原始出处核对",
+    "值得注意的是，带数字和日期的判断逐项回到原始出处核对",
+  );
+  const checked = checkDeterministicDraftGates(withCliche, FROZEN_MATERIALS);
+  assert.ok(checked.warnings.some((w) => w.includes("值得注意的是")));
+});
+
+test("multi-platform routing validation and distribution bundle builder enforce SSOT boundaries", () => {
+  const routingDoc: CopublisherProjectRouting = {
+    project: "aihot",
+    version: "v3.1",
+    routing: {
+      p0: [
+        { platform: "gzh", account: "职场螺丝刀" },
+        { platform: "toutiao", account: "懿起看中国" },
+      ],
+      p1: [{ platform: "gzh", account: "日日生金日日福" }],
+      p2: [{ platform: "weibo", account: "懿起看中国" }],
+      forbidden: [{ platform: "douyin", reason: "禁投纯 AI 热点" }],
+    },
+  };
+
+  validateEditorialAccountAgainstRouting(routingDoc, "懿起看中国", "toutiao");
+  assert.throws(
+    () => validateEditorialAccountAgainstRouting(routingDoc, "懿起好物剧", "douyin"),
+    /禁止投放 douyin/,
+  );
+
+  const bundle = buildCopublisherDistributionBundle({
+    batchId: "aihot-20261228-test",
+    title: "测试批次",
+    routingDoc,
+    items: [
+      {
+        account: "ririshengjinrifu",
+        title: "测试公众号标题",
+        htmlPath: "/tmp/test.html",
+        cover: "/tmp/cover.png",
+      },
+      {
+        account: "toutiao_yiqikanzhongguo",
+        title: "测试头条标题",
+        markdownPath: "/tmp/toutiao.md",
+        headless: true,
+      },
+    ],
+  });
+  assert.equal(bundle.project, "aihot");
+  assert.equal(bundle.targets.length, 2);
+  assert.equal(bundle.targets[0]?.platform, "gzh");
+  assert.equal(bundle.targets[0]?.account, "日日生金日日福");
+  assert.equal(bundle.targets[1]?.platform, "toutiao");
+  assert.equal(bundle.targets[1]?.account, "懿起看中国");
+});
+
+test("handoff rejects non-gzh single-pack handoff without target=matrix and enforces SSOT no-comment dynamically", async () => {
+  await assert.rejects(
+    () =>
+      handoffMotherDraftToCopublisher({
+        markdown: VALID_MOTHER_DRAFT,
+        account: "weibo_yiqikanzhongguo",
+        materials: FROZEN_MATERIALS,
+        opsUrl: "http://127.0.0.1:1",
+      }),
+    /非公众号平台 weibo 不支持单独打包/,
+  );
+
+  let normalizeCalled = 0;
+  const server = http.createServer((req, res) => {
+    if (req.method === "GET" && req.url?.startsWith("/api/matrix-routing")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          project: "aihot",
+          version: "v3.1",
+          global_rules: { light_no_comment_platforms: ["weibo"] },
+          routing: {
+            p2: [{ platform: "weibo", account: "懿起看中国" }],
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/packs/normalize") {
+      normalizeCalled += 1;
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify({ pack: { pack_id: "x" } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  try {
+    const withCommentPrompt = VALID_MOTHER_DRAFT.replace(
+      "带数字和日期的判断逐项回到原始出处核对",
+      "欢迎留言在评论区聊聊你的看法",
+    );
+    await assert.rejects(
+      () =>
+        handoffMotherDraftToCopublisher({
+          markdown: withCommentPrompt,
+          account: "weibo_yiqikanzhongguo",
+          target: "matrix",
+          materials: FROZEN_MATERIALS,
+          enforceRouting: true,
+          opsUrl: `http://127.0.0.1:${port}`,
+        }),
+      /禁止出现引导评论区互动的话术/,
+    );
+    assert.equal(normalizeCalled, 0);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

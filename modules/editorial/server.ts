@@ -40,6 +40,7 @@ const VerifyDraftRequestSchema = z.object({
 const HandoffDraftRequestSchema = z.object({
   account: z.string().trim().min(1),
   markdown: z.string().trim().min(1),
+  target: z.enum(["gzh", "matrix", "xhs"]).optional(),
   cardPolicy: z.enum(["none", "generate"]).optional(),
   packId: z.string().trim().min(1).optional(),
   digest: z.string().trim().optional(),
@@ -149,6 +150,10 @@ export const EDITORIAL_SERVER_MODULE = defineServerModule({
             materials,
           },
           parsed.markdown,
+          {
+            titleMaxChars: profile.titleMaxChars,
+            allowCommentPrompt: profile.allowCommentPrompt,
+          },
         );
         return { profile, draft };
       }),
@@ -167,6 +172,7 @@ export const EDITORIAL_SERVER_MODULE = defineServerModule({
           markdown: parsed.markdown,
           account: parsed.account,
           materials,
+          target: parsed.target,
           cardPolicy: parsed.cardPolicy,
           packId: parsed.packId,
           digest: parsed.digest,
