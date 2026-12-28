@@ -22,6 +22,8 @@ const GenerateDraftRequestSchema = z.object({
   topic: z.string().trim().optional(),
   articleIds: z.array(z.string().trim().min(1)).optional(),
   materials: z.array(FrozenMaterialSchema).optional(),
+  enforceRouting: z.boolean().optional(),
+  project: z.string().trim().min(1).optional(),
 });
 
 const VerifyDraftRequestSchema = z.object({
@@ -31,6 +33,8 @@ const VerifyDraftRequestSchema = z.object({
   markdown: z.string().trim().min(1),
   articleIds: z.array(z.string().trim().min(1)).optional(),
   materials: z.array(FrozenMaterialSchema).optional(),
+  enforceRouting: z.boolean().optional(),
+  project: z.string().trim().min(1).optional(),
 });
 
 const HandoffDraftRequestSchema = z.object({
@@ -42,6 +46,8 @@ const HandoffDraftRequestSchema = z.object({
   author: z.string().trim().optional(),
   articleIds: z.array(z.string().trim().min(1)).optional(),
   materials: z.array(FrozenMaterialSchema).optional(),
+  enforceRouting: z.boolean().optional(),
+  project: z.string().trim().min(1).optional(),
 });
 
 function guarded(
@@ -165,6 +171,8 @@ export const EDITORIAL_SERVER_MODULE = defineServerModule({
           packId: parsed.packId,
           digest: parsed.digest,
           author: parsed.author,
+          enforceRouting: parsed.enforceRouting ?? true,
+          project: parsed.project,
         });
         await audit(admin.actor, "editorial.draft.handoff", "editorial", pack.pack_id, null, {
           account: parsed.account,

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { request as httpRequest } from "node:http";
 import { test, type TestContext } from "node:test";
 import { installModules } from "@aihot/backend/modules";
-import { MODULES } from "@aihot/site/modules";
+import { WEB_MODULES } from "@aihot/site/modules/web";
 import { pollFor } from "../../../tests/poll.ts";
 import { createMergedTestApp, feedItem } from "./web-server.ts";
 
@@ -231,7 +231,7 @@ test("home search redirects preserve the original query while ordinary public pa
   assert.equal(redirect.headers.location, "/all" + query);
 });
 
-test("cold documents and cached 200/304 bot reads invoke requestAnswered directly in-process", { skip: !MODULES.length && "no module reports document reads" }, async (t) => {
+test("cold documents and cached 200/304 bot reads invoke requestAnswered directly in-process", { skip: !WEB_MODULES.some((m) => m.root?.documentHeaders) && "no module reports document reads" }, async (t) => {
   const recorded: Array<[string | undefined, string, number]> = [];
   installModules([{
     name: "capture-bot-reads",
