@@ -1,4 +1,8 @@
-import { resolveEditorialProfile, type AccountEditorialProfile } from "./profiles.ts";
+import {
+  resolveAllowCommentPrompt,
+  resolveEditorialProfile,
+  type AccountEditorialProfile,
+} from "./profiles.ts";
 import { checkDeterministicDraftGates, type FrozenMaterial } from "./quality.ts";
 
 export interface CopublisherPackSummary {
@@ -190,7 +194,7 @@ export function buildCopublisherDistributionBundle(input: {
   title: string;
   project?: string;
   items: readonly DistributionBundleItem[];
-  routingDoc?: CopublisherProjectRouting;
+  routingDoc: CopublisherProjectRouting;
 }): CopublisherDistributionBundle {
   const project = (input.project ?? "aihot").trim() || "aihot";
   const targets: Array<Record<string, unknown>> = [];
@@ -198,9 +202,7 @@ export function buildCopublisherDistributionBundle(input: {
   for (const item of input.items) {
     const profile = resolveEditorialProfile(item.account);
     const platform = profile.platform ?? "gzh";
-    if (input.routingDoc) {
-      validateEditorialAccountAgainstRouting(input.routingDoc, profile.name, platform);
-    }
+    validateEditorialAccountAgainstRouting(input.routingDoc, profile.name, platform);
     const target: Record<string, unknown> = {
       platform,
       account: profile.name,
@@ -230,19 +232,33 @@ export async function handoffMotherDraftToCopublisher(
 ): Promise<CopublisherPackSummary> {
   const profile = resolveEditorialProfile(options.account);
   const platform = profile.platform ?? "gzh";
-  if (options.materials && options.materials.length > 0) {
-    checkDeterministicDraftGates(options.markdown, options.materials, {
-      titleMaxChars: profile.titleMaxChars,
-      allowCommentPrompt: profile.allowCommentPrompt,
-    });
+  if (platform !== "gzh" && options.target !== "matrix") {
+    throw Object.assign(
+      new Error(
+        `非公众号平台 ${platform} 不支持单独打包，请使用 buildCopublisherDistributionBundle 走 draft-batch 或显式指定 target: "matrix"`,
+      ),
+      { statusCode: 400 },
+    );
   }
+
+  let routingDoc: CopublisherProjectRouting | undefined;
   if (options.enforceRouting) {
-    const routingDoc = await fetchCopublisherMatrixRouting({
+    routingDoc = await fetchCopublisherMatrixRouting({
       project: options.project,
       opsUrl: options.opsUrl,
       opsToken: options.opsToken,
     });
     validateEditorialAccountAgainstRouting(routingDoc, profile.name, platform);
+  }
+
+  if (options.materials && options.materials.length > 0) {
+    const allowCommentPrompt = routingDoc
+      ? resolveAllowCommentPrompt(platform, routingDoc)
+      : profile.allowCommentPrompt;
+    checkDeterministicDraftGates(options.markdown, options.materials, {
+      titleMaxChars: profile.titleMaxChars,
+      allowCommentPrompt,
+    });
   }
   const { baseUrl, token } = resolveCopublisherConnection(options.opsUrl, options.opsToken);
   const headers = buildAuthHeaders(token, true);

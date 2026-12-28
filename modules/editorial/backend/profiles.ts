@@ -116,9 +116,31 @@ export const EDITORIAL_PROFILES: Readonly<Record<string, AccountEditorialProfile
     requirements:
       "纯文本带双井号话题，不使用 Markdown 语法，严禁出现任何引导评论的话术。",
     traits: ["public_news", "personal_finance"],
-    allowCommentPrompt: false,
   },
 };
+
+export interface MatrixRoutingSnapshot {
+  project: string;
+  global_rules?: {
+    light_no_comment_platforms?: readonly string[];
+    [key: string]: unknown;
+  };
+  routing: {
+    p0?: ReadonlyArray<{ platform: string; account?: string | null }>;
+    p1?: ReadonlyArray<{ platform: string; account?: string | null }>;
+    p2?: ReadonlyArray<{ platform: string; account?: string | null }>;
+    forbidden?: ReadonlyArray<{ platform: string; reason?: string }>;
+  };
+}
+
+/** Derive comment-prompt permission from copublisher SSOT global_rules. */
+export function resolveAllowCommentPrompt(
+  platform: EditorialPlatform,
+  routingDoc?: MatrixRoutingSnapshot,
+): boolean {
+  const noCommentPlatforms = routingDoc?.global_rules?.light_no_comment_platforms ?? [];
+  return !noCommentPlatforms.includes(platform);
+}
 
 export function resolveEditorialProfile(
   accountIdOrProfile: string | AccountEditorialProfile,
@@ -143,30 +165,41 @@ export function resolveEditorialProfile(
   return found;
 }
 
-/** Soft-match editorial profiles by content traits, optionally filtering against copublisher allowed targets. */
+/** Soft-match editorial profiles by content traits against required copublisher SSOT routing. */
 export function selectEditorialProfilesForTraits(
   traits: readonly ContentTrait[],
-  allowedTargets?: ReadonlyArray<{ platform: string; account?: string | null }>,
+  routingDoc: MatrixRoutingSnapshot,
 ): {
   selected: AccountEditorialProfile[];
   skipped: Array<{ profile: AccountEditorialProfile; reason: string }>;
 } {
   const traitSet = new Set(traits);
+  const routing = routingDoc.routing ?? {};
+  const allowedTargets = [...(routing.p0 ?? []), ...(routing.p1 ?? []), ...(routing.p2 ?? [])];
+  const forbiddenPlatforms = new Map(
+    (routing.forbidden ?? []).map((entry) => [entry.platform, entry.reason ?? "forbidden"]),
+  );
   const selected: AccountEditorialProfile[] = [];
   const skipped: Array<{ profile: AccountEditorialProfile; reason: string }> = [];
 
   for (const profile of Object.values(EDITORIAL_PROFILES)) {
     const platform = profile.platform ?? "gzh";
-    if (allowedTargets) {
-      const allowed = allowedTargets.some(
-        (entry) =>
-          entry.platform === platform &&
-          (!entry.account || entry.account.trim() === profile.name),
-      );
-      if (!allowed) {
-        skipped.push({ profile, reason: "不在矩阵路由允许列表中" });
-        continue;
-      }
+    if (forbiddenPlatforms.has(platform)) {
+      skipped.push({
+        profile,
+        reason: `矩阵路由禁投 ${platform} (${forbiddenPlatforms.get(platform)})`,
+      });
+      continue;
+    }
+
+    const allowed = allowedTargets.some(
+      (entry) =>
+        entry.platform === platform &&
+        (!entry.account || entry.account.trim() === profile.name),
+    );
+    if (!allowed) {
+      skipped.push({ profile, reason: "不在矩阵路由允许列表中" });
+      continue;
     }
 
     const avoidMatch = (profile.avoidTraits ?? []).find((t) => traitSet.has(t));
@@ -181,7 +214,10 @@ export function selectEditorialProfilesForTraits(
       continue;
     }
 
-    selected.push(profile);
+    selected.push({
+      ...profile,
+      allowCommentPrompt: resolveAllowCommentPrompt(platform, routingDoc),
+    });
   }
 
   return { selected, skipped };
